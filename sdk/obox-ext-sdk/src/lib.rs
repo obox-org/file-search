@@ -479,6 +479,9 @@ pub unsafe fn read_c_str(ptr: *const c_char) -> String {
 
 /// Export standard obox C-ABI lifecycle entrypoints (`activate` + `deactivate`) from a Rust extension crate.
 ///
+/// The compiled `index.dll` / `index.so` / `index.dylib` / `index.rlib` exports both canonical
+/// `activate` / `deactivate` C-ABI symbols and `obox_ext_activate` / `obox_ext_deactivate` aliases.
+///
 /// ```ignore
 /// use obox_ext_sdk::{ExtensionContext, OboxApi, obox_export_extension};
 /// use serde_json::{json, Value};
@@ -510,7 +513,7 @@ macro_rules! obox_export_extension {
         ) -> *mut ::std::os::raw::c_char {
             $crate::set_host_vtable(Some(vtable));
             $crate::clear_command_handlers();
-            let raw = $crate::read_c_str(ctx_json);
+            let raw = unsafe { $crate::read_c_str(ctx_json) };
             let snap: $crate::ContextSnapshot = match ::serde_json::from_str(&raw) {
                 Ok(s) => s,
                 Err(err) => {
@@ -540,8 +543,8 @@ macro_rules! obox_export_extension {
             cmd_id: *const ::std::os::raw::c_char,
             args_json: *const ::std::os::raw::c_char,
         ) -> *mut ::std::os::raw::c_char {
-            let cmd = $crate::read_c_str(cmd_id);
-            let raw_args = $crate::read_c_str(args_json);
+            let cmd = unsafe { $crate::read_c_str(cmd_id) };
+            let raw_args = unsafe { $crate::read_c_str(args_json) };
             let args: Vec<::serde_json::Value> =
                 ::serde_json::from_str(&raw_args).unwrap_or_default();
             match $crate::invoke_registered_command(&cmd, &args) {
@@ -564,7 +567,26 @@ macro_rules! obox_export_extension {
 
         #[no_mangle]
         pub unsafe extern "C" fn obox_ext_free_string(ptr: *mut ::std::os::raw::c_char) {
-            $crate::free_c_string(ptr);
+            unsafe { $crate::free_c_string(ptr) };
+        }
+
+        /// Canonical unmangled `activate` and `deactivate` symbols exported directly into
+        /// `index.dll` / `index.so` / `index.dylib` / `index.rlib` without colliding with
+        /// crate-root Rust functions named `activate` / `deactivate`.
+        #[doc(hidden)]
+        pub mod __obox_ext_exports {
+            #[no_mangle]
+            pub unsafe extern "C" fn activate(
+                ctx_json: *const ::std::os::raw::c_char,
+                vtable: $crate::OboxHostVTable,
+            ) -> *mut ::std::os::raw::c_char {
+                unsafe { super::obox_ext_activate(ctx_json, vtable) }
+            }
+
+            #[no_mangle]
+            pub unsafe extern "C" fn deactivate() -> *mut ::std::os::raw::c_char {
+                unsafe { super::obox_ext_deactivate() }
+            }
         }
     };
 }
