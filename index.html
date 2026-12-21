@@ -517,6 +517,10 @@
         nextScheduledBuildAt: 0,
         dailyAutoEnabled: true,
         dailyIntervalHours: 24,
+        indexPath: '',
+        indexAlgorithm: '',
+        dirNodeCount: 0,
+        gramBucketCount: 0,
       };
 
       const queryInput = document.getElementById('queryInput');
@@ -664,7 +668,15 @@
         }
 
         const roots = Array.isArray(lastStatus.roots) ? lastStatus.roots : [];
-        rootsSummaryEl.textContent = roots.length > 0 ? roots.join(' · ') : '';
+        const treeDirs = Number(lastStatus.dirNodeCount || 0);
+        const buckets = Number(lastStatus.gramBucketCount || 0);
+        const idxStats = treeDirs > 0
+          ? ' · ' + treeDirs.toLocaleString() + ' dirs / ' + buckets.toLocaleString() + ' grams'
+          : '';
+        rootsSummaryEl.textContent = (roots.length > 0 ? roots.join(' · ') : '') + idxStats;
+        if (lastStatus.indexPath) {
+          rootsSummaryEl.title = (lastStatus.indexAlgorithm ? lastStatus.indexAlgorithm + '\n' : '') + lastStatus.indexPath;
+        }
       }
 
       function renderResults() {

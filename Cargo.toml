@@ -1,6 +1,6 @@
 [package]
 name = "file-search"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "MIT"
 description = "Installable Rust native Everything-style full-disk file search extension for obox"
