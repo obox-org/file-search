@@ -1,5 +1,5 @@
 use obox_ext_sdk::{
-    obox_export_extension, ExtensionContext, OboxApi, SearchProviderRegistration,
+    ExtensionContext, OboxApi, OboxHostVTable, SearchProviderRegistration, OBOX_EXT_ABI_VERSION,
 };
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -707,7 +707,7 @@ fn parse_custom_roots_setting(val: Option<Value>) -> Option<Vec<String>> {
     }
 }
 
-fn activate(context: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String> {
+fn on_activate(context: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String> {
     let eng = engine();
     let custom_roots = parse_custom_roots_setting(
         obox.workspace.get_configuration("fileSearch.customRoots"),
@@ -825,10 +825,39 @@ fn activate(context: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, Str
     }))
 }
 
-fn deactivate() {
+fn on_deactivate() {
     if let Some(eng) = ENGINE.get() {
         eng.stop();
     }
 }
 
-obox_export_extension!(activate, deactivate);
+#[no_mangle]
+pub extern "C" fn obox_ext_abi_version() -> u32 {
+    OBOX_EXT_ABI_VERSION
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn activate(
+    ctx_json: *const std::os::raw::c_char,
+    vtable: OboxHostVTable,
+) -> *mut std::os::raw::c_char {
+    unsafe { obox_ext_sdk::dispatch_activate(ctx_json, vtable, on_activate) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn deactivate() -> *mut std::os::raw::c_char {
+    unsafe { obox_ext_sdk::dispatch_deactivate(on_deactivate) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obox_ext_invoke_command(
+    cmd_id: *const std::os::raw::c_char,
+    args_json: *const std::os::raw::c_char,
+) -> *mut std::os::raw::c_char {
+    unsafe { obox_ext_sdk::dispatch_invoke_command(cmd_id, args_json) }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn obox_ext_free_string(ptr: *mut std::os::raw::c_char) {
+    unsafe { obox_ext_sdk::free_c_string(ptr) };
+}

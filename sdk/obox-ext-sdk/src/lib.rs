@@ -477,27 +477,67 @@ pub unsafe fn read_c_str(ptr: *const c_char) -> String {
     CStr::from_ptr(ptr).to_string_lossy().into_owned()
 }
 
+/// Executes a Rust extension's `activate` lifecycle handler over the obox C-ABI.
+pub unsafe fn dispatch_activate<F>(
+    ctx_json: *const c_char,
+    vtable: OboxHostVTable,
+    handler: F,
+) -> *mut c_char
+where
+    F: FnOnce(&mut ExtensionContext, &OboxApi) -> Result<Value, String>,
+{
+    set_host_vtable(Some(vtable));
+    clear_command_handlers();
+    let raw = unsafe { read_c_str(ctx_json) };
+    let snap: ContextSnapshot = match serde_json::from_str(&raw) {
+        Ok(s) => s,
+        Err(err) => {
+            return to_c_string(
+                json!({
+                    "ok": false,
+                    "error": format!("Invalid ExtensionContext JSON: {err}")
+                })
+                .to_string(),
+            );
+        }
+    };
+    let api = OboxApi::from_snapshot(&snap);
+    let mut ctx = ExtensionContext::from_snapshot(snap);
+    match handler(&mut ctx, &api) {
+        Ok(exports) => to_c_string(json!({ "ok": true, "exports": exports }).to_string()),
+        Err(err) => to_c_string(json!({ "ok": false, "error": err }).to_string()),
+    }
+}
+
+/// Executes a registered command inside a Rust extension over the obox C-ABI.
+pub unsafe fn dispatch_invoke_command(
+    cmd_id: *const c_char,
+    args_json: *const c_char,
+) -> *mut c_char {
+    let cmd = unsafe { read_c_str(cmd_id) };
+    let raw_args = unsafe { read_c_str(args_json) };
+    let args: Vec<Value> = serde_json::from_str(&raw_args).unwrap_or_default();
+    match invoke_registered_command(&cmd, &args) {
+        Ok(result) => to_c_string(json!({ "ok": true, "result": result }).to_string()),
+        Err(err) => to_c_string(json!({ "ok": false, "error": err }).to_string()),
+    }
+}
+
+/// Executes a Rust extension's `deactivate` lifecycle handler over the obox C-ABI.
+pub unsafe fn dispatch_deactivate<F>(handler: F) -> *mut c_char
+where
+    F: FnOnce(),
+{
+    handler();
+    clear_command_handlers();
+    set_host_vtable(None);
+    to_c_string(json!({ "ok": true }).to_string())
+}
+
 /// Export standard obox C-ABI lifecycle entrypoints (`activate` + `deactivate`) from a Rust extension crate.
 ///
 /// The compiled `index.dll` / `index.so` / `index.dylib` / `index.rlib` exports both canonical
 /// `activate` / `deactivate` C-ABI symbols and `obox_ext_activate` / `obox_ext_deactivate` aliases.
-///
-/// ```ignore
-/// use obox_ext_sdk::{ExtensionContext, OboxApi, obox_export_extension};
-/// use serde_json::{json, Value};
-///
-/// fn activate(context: &mut ExtensionContext, obox: &OboxApi) -> Result<Value, String> {
-///     let cmd = obox.commands.register_command("myExt.hello", |_args| {
-///         Ok(json!({ "message": "Hello from Rust!" }))
-///     });
-///     context.subscriptions.push(cmd);
-///     Ok(json!({ "ready": true }))
-/// }
-///
-/// fn deactivate() {}
-///
-/// obox_export_extension!(activate, deactivate);
-/// ```
 #[macro_export]
 macro_rules! obox_export_extension {
     ($activate_fn:path, $deactivate_fn:path) => {
@@ -511,31 +551,7 @@ macro_rules! obox_export_extension {
             ctx_json: *const ::std::os::raw::c_char,
             vtable: $crate::OboxHostVTable,
         ) -> *mut ::std::os::raw::c_char {
-            $crate::set_host_vtable(Some(vtable));
-            $crate::clear_command_handlers();
-            let raw = unsafe { $crate::read_c_str(ctx_json) };
-            let snap: $crate::ContextSnapshot = match ::serde_json::from_str(&raw) {
-                Ok(s) => s,
-                Err(err) => {
-                    return $crate::to_c_string(
-                        ::serde_json::json!({
-                            "ok": false,
-                            "error": format!("Invalid ExtensionContext JSON: {err}")
-                        })
-                        .to_string(),
-                    );
-                }
-            };
-            let api = $crate::OboxApi::from_snapshot(&snap);
-            let mut ctx = $crate::ExtensionContext::from_snapshot(snap);
-            match $activate_fn(&mut ctx, &api) {
-                Ok(exports) => $crate::to_c_string(
-                    ::serde_json::json!({ "ok": true, "exports": exports }).to_string(),
-                ),
-                Err(err) => $crate::to_c_string(
-                    ::serde_json::json!({ "ok": false, "error": err }).to_string(),
-                ),
-            }
+            unsafe { $crate::dispatch_activate(ctx_json, vtable, $activate_fn) }
         }
 
         #[no_mangle]
@@ -543,26 +559,12 @@ macro_rules! obox_export_extension {
             cmd_id: *const ::std::os::raw::c_char,
             args_json: *const ::std::os::raw::c_char,
         ) -> *mut ::std::os::raw::c_char {
-            let cmd = unsafe { $crate::read_c_str(cmd_id) };
-            let raw_args = unsafe { $crate::read_c_str(args_json) };
-            let args: Vec<::serde_json::Value> =
-                ::serde_json::from_str(&raw_args).unwrap_or_default();
-            match $crate::invoke_registered_command(&cmd, &args) {
-                Ok(result) => $crate::to_c_string(
-                    ::serde_json::json!({ "ok": true, "result": result }).to_string(),
-                ),
-                Err(err) => $crate::to_c_string(
-                    ::serde_json::json!({ "ok": false, "error": err }).to_string(),
-                ),
-            }
+            unsafe { $crate::dispatch_invoke_command(cmd_id, args_json) }
         }
 
         #[no_mangle]
         pub unsafe extern "C" fn obox_ext_deactivate() -> *mut ::std::os::raw::c_char {
-            $deactivate_fn();
-            $crate::clear_command_handlers();
-            $crate::set_host_vtable(None);
-            $crate::to_c_string(::serde_json::json!({ "ok": true }).to_string())
+            unsafe { $crate::dispatch_deactivate($deactivate_fn) }
         }
 
         #[no_mangle]
