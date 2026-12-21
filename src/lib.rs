@@ -2427,11 +2427,12 @@ impl FileSearchEngine {
             .into_iter()
             .map(|(score, idx)| snap.to_dto(idx, score))
             .collect();
+        let entry_len = entries.len();
 
         SearchResponseDto {
             query: query.to_string(),
             entries,
-            total_matches: total_matches.max(entries.len()),
+            total_matches: total_matches.max(entry_len),
             indexed_count: total_entries,
             indexing: self.indexing.load(Ordering::Relaxed),
             build_mode: mode_to_str(self.build_mode.load(Ordering::Relaxed)).to_string(),
