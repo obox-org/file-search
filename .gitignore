@@ -1,0 +1,11 @@
+/target/
+/dist-oix/
+/index.dll
+/index.so
+/index.dylib
+/index.rlib
+Cargo.lock
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

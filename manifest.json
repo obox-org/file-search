@@ -1,0 +1,64 @@
+{
+  "id": "file-search.community",
+  "name": "%ext.name%",
+  "author": "community",
+  "publisher": "community",
+  "version": "1.0.0",
+  "description": "%ext.desc%",
+  "icon": "Search",
+  "category": "utilities",
+  "runtime": "rust",
+  "target": "win32-x64",
+  "defaultInstalled": false,
+  "contributes": {
+    "apps": [
+      {
+        "id": "file-search",
+        "name": "%app.name%",
+        "shortDescription": "%app.desc%",
+        "icon": "Search",
+        "category": "utilities",
+        "defaultLaunchMode": "window",
+        "defaultSize": { "width": 980, "height": 640 },
+        "entry": "index.html"
+      }
+    ],
+    "commands": [
+      {
+        "command": "fileSearch.openApp",
+        "title": "%cmd.openApp%",
+        "category": "%ext.name%",
+        "icon": "Search"
+      },
+      {
+        "command": "fileSearch.rebuildIndex",
+        "title": "%cmd.rebuildIndex%",
+        "category": "%ext.name%",
+        "icon": "RefreshCw"
+      }
+    ],
+    "searchProviders": [
+      {
+        "id": "file-search.provider",
+        "title": "%provider.title%",
+        "placeholder": "%provider.placeholder%",
+        "searchCommand": "fileSearch.search",
+        "openCommand": "fileSearch.openPath",
+        "revealCommand": "fileSearch.revealPath",
+        "statusCommand": "fileSearch.getStatus",
+        "rebuildCommand": "fileSearch.rebuildIndex",
+        "priority": 100
+      }
+    ],
+    "settings": [
+      {
+        "key": "fileSearch.customRoots",
+        "section": "extensions",
+        "title": "%setting.customRoots.title%",
+        "description": "%setting.customRoots.desc%",
+        "type": "string",
+        "defaultValue": ""
+      }
+    ]
+  }
+}

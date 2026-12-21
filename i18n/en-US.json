@@ -1,0 +1,12 @@
+{
+  "ext.name": "File Search (Everything)",
+  "ext.desc": "High-speed Rust native full-disk fuzzy file & directory search extension with a standalone micro-frontend app and obox search bar integration.",
+  "app.name": "File Search",
+  "app.desc": "Everything-style instant full-disk fuzzy file & folder search",
+  "cmd.openApp": "Open File Search Window",
+  "cmd.rebuildIndex": "Rebuild Full-Disk File Index",
+  "provider.title": "FILES",
+  "provider.placeholder": "Fuzzy search all files & folders, or prefix > for commands & extensions...",
+  "setting.customRoots.title": "Custom Search Root Directories",
+  "setting.customRoots.desc": "Leave empty to index all drives and directories automatically. Separate multiple absolute paths with semicolons (;) and click Rebuild Index to apply."
+}

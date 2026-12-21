@@ -1,0 +1,12 @@
+{
+  "ext.name": "全ドライブファイル検索 (Everything)",
+  "ext.desc": "Rust ネイティブ拡張による高速な全ディレクトリあいまい検索。独立マイクロアプリと obox 検索バー連携を提供します。",
+  "app.name": "ファイル検索",
+  "app.desc": "Everything 風の高速全ドライブファイル・フォルダ検索",
+  "cmd.openApp": "ファイル検索ウィンドウを開く",
+  "cmd.rebuildIndex": "全ファイルインデックスを再構築",
+  "provider.title": "ファイル",
+  "provider.placeholder": "ファイル/フォルダ名であいまい検索、> でコマンド・拡張を呼び出し...",
+  "setting.customRoots.title": "カスタム検索ルートディレクトリ",
+  "setting.customRoots.desc": "空のままにすると全ドライブ・全ディレクトリを自動的にインデックスします。複数パスはセミコロン (;) で区切ってください。"
+}
