@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 pub const OBOX_EXT_ABI_VERSION: u32 = 1;
 
@@ -53,7 +53,7 @@ pub struct ContextSnapshot {
     pub l10n_bundle: HashMap<String, String>,
 }
 
-type CommandHandler = Box<dyn Fn(&[Value]) -> Result<Value, String> + Send + Sync>;
+type CommandHandler = Arc<dyn Fn(&[Value]) -> Result<Value, String> + Send + Sync>;
 
 static HOST_VTABLE: OnceLock<Mutex<Option<OboxHostVTable>>> = OnceLock::new();
 static COMMAND_HANDLERS: OnceLock<Mutex<HashMap<String, CommandHandler>>> = OnceLock::new();
@@ -82,12 +82,15 @@ pub fn clear_command_handlers() {
 
 #[doc(hidden)]
 pub fn invoke_registered_command(command: &str, args: &[Value]) -> Result<Value, String> {
-    let guard = command_registry()
-        .lock()
-        .map_err(|_| "Command registry lock poisoned".to_string())?;
-    let handler = guard
-        .get(command)
-        .ok_or_else(|| format!("Command \"{command}\" is not registered by this Rust extension"))?;
+    let handler = {
+        let guard = command_registry()
+            .lock()
+            .map_err(|_| "Command registry lock poisoned".to_string())?;
+        guard
+            .get(command)
+            .cloned()
+            .ok_or_else(|| format!("Command \"{command}\" is not registered by this Rust extension"))?
+    };
     handler(args)
 }
 
@@ -287,7 +290,7 @@ impl CommandsApi {
         F: Fn(&[Value]) -> Result<Value, String> + Send + Sync + 'static,
     {
         if let Ok(mut guard) = command_registry().lock() {
-            guard.insert(command.to_string(), Box::new(handler));
+            guard.insert(command.to_string(), Arc::new(handler));
         }
         let _ = host_rpc("commands.registerCommand", json!({ "command": command }));
         Disposable {

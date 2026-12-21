@@ -725,12 +725,32 @@
         }
       }
 
+      let searchInFlight = false;
+      let pendingSearch = false;
+
+      function updateSelectionHighlight(nextIndex) {
+        const prevEl = resultsEl.querySelector('.row.selected');
+        if (prevEl) prevEl.classList.remove('selected');
+        selectedIndex = nextIndex;
+        const nextEl = resultsEl.querySelector('.row[data-idx="' + selectedIndex + '"]');
+        if (nextEl) {
+          nextEl.classList.add('selected');
+          nextEl.scrollIntoView({ block: 'nearest' });
+        }
+      }
+
       async function runSearch() {
         const raw = queryInput.value.trim();
         if (!raw) {
+          searchSeq++;
+          pendingSearch = false;
           entries = [];
           selectedIndex = 0;
           renderResults();
+          return;
+        }
+        if (searchInFlight) {
+          pendingSearch = true;
           return;
         }
         const effectiveQuery =
@@ -740,21 +760,30 @@
 
         const seq = ++searchSeq;
         if (!window.obox || !window.obox.commands) return;
+        searchInFlight = true;
+        pendingSearch = false;
         try {
           const res = await window.obox.commands.executeCommand('fileSearch.search', effectiveQuery, 200);
-          if (seq !== searchSeq || !res) return;
-          entries = Array.isArray(res.entries) ? res.entries : [];
-          selectedIndex = 0;
-          lastStatus.indexedCount = Number(res.indexedCount || lastStatus.indexedCount || 0);
-          lastStatus.indexing = Boolean(res.indexing);
-          if (res.buildMode) lastStatus.buildMode = res.buildMode;
-          renderStatus();
-          renderResults();
-          const total = Number(res.totalMatches || entries.length);
-          const ms = Number(res.durationMs || 0).toFixed(1);
-          footerStatsEl.textContent = entries.length + (total > entries.length ? ' / ' + total : '') + ' · ' + ms + 'ms';
+          if (seq === searchSeq && res) {
+            entries = Array.isArray(res.entries) ? res.entries : [];
+            selectedIndex = 0;
+            lastStatus.indexedCount = Number(res.indexedCount || lastStatus.indexedCount || 0);
+            lastStatus.indexing = Boolean(res.indexing);
+            if (res.buildMode) lastStatus.buildMode = res.buildMode;
+            renderStatus();
+            renderResults();
+            const total = Number(res.totalMatches || entries.length);
+            const ms = Number(res.durationMs || 0).toFixed(1);
+            footerStatsEl.textContent = entries.length + (total > entries.length ? ' / ' + total : '') + ' · ' + ms + 'ms';
+          }
         } catch (err) {
           console.error(err);
+        } finally {
+          searchInFlight = false;
+          if (pendingSearch) {
+            pendingSearch = false;
+            void runSearch();
+          }
         }
       }
 
@@ -770,7 +799,7 @@
         } catch {
           // Ignore while extension activates
         }
-        statusTimer = setTimeout(pollStatus, lastStatus.indexing ? 600 : 3500);
+        statusTimer = setTimeout(pollStatus, lastStatus.indexing ? 1000 : 8000);
       }
 
       async function triggerIndexBuild(mode) {
@@ -792,21 +821,19 @@
 
       queryInput.addEventListener('input', () => {
         if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(runSearch, 40);
+        debounceTimer = setTimeout(() => void runSearch(), 80);
       });
 
       queryInput.addEventListener('keydown', (e) => {
         if (e.key === 'ArrowDown') {
           e.preventDefault();
           if (entries.length > 0) {
-            selectedIndex = Math.min(selectedIndex + 1, entries.length - 1);
-            renderResults();
+            updateSelectionHighlight(Math.min(selectedIndex + 1, entries.length - 1));
           }
         } else if (e.key === 'ArrowUp') {
           e.preventDefault();
           if (entries.length > 0) {
-            selectedIndex = Math.max(selectedIndex - 1, 0);
-            renderResults();
+            updateSelectionHighlight(Math.max(selectedIndex - 1, 0));
           }
         } else if (e.key === 'Enter' && entries[selectedIndex]) {
           e.preventDefault();
@@ -824,8 +851,7 @@
         }
         const row = e.target.closest('.row');
         if (row) {
-          selectedIndex = Number(row.getAttribute('data-idx'));
-          renderResults();
+          updateSelectionHighlight(Number(row.getAttribute('data-idx')));
         }
       });
 
@@ -840,7 +866,7 @@
         chip.addEventListener('click', () => {
           filterMode = chip.getAttribute('data-filter') || 'all';
           document.querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c === chip));
-          runSearch();
+          void runSearch();
         });
       });
 

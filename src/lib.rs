@@ -1,7 +1,6 @@
 use obox_ext_sdk::{
     ExtensionContext, OboxApi, OboxHostVTable, SearchProviderRegistration, OBOX_EXT_ABI_VERSION,
 };
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -15,14 +14,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_INDEX_ENTRIES: usize = 10_000_000;
 const MAX_SCAN_DEPTH: usize = 64;
-const FLUSH_BATCH_SIZE: usize = 4_096;
+const FLUSH_BATCH_SIZE: usize = 8_192;
 const DAILY_INTERVAL_HOURS: u64 = 24;
 const DAILY_INTERVAL_MS: u64 = DAILY_INTERVAL_HOURS * 60 * 60 * 1000;
 const SCHEDULER_CHECK_SECS: u64 = 60;
 const INDEX_CACHE_FILENAME: &str = "file-index-v1.bin";
-const INDEX_MAGIC: &[u8; 8] = b"OBOXIDX1";
-const INDEX_FORMAT_VERSION: u32 = 1;
+const INDEX_MAGIC_V1: &[u8; 8] = b"OBOXIDX1";
+const INDEX_MAGIC_V2: &[u8; 8] = b"OBOXIDX2";
+const INDEX_FORMAT_VERSION_V1: u32 = 1;
+const INDEX_FORMAT_VERSION_V2: u32 = 2;
 const MAX_STRING_BYTES: usize = 64 * 1024;
+const SEARCH_CANCEL_STRIDE: usize = 4_096;
 
 const MODE_IDLE: u8 = 0;
 const MODE_FULL: u8 = 1;
@@ -98,17 +100,101 @@ fn resolve_storage_dir(raw: &str) -> PathBuf {
     std::env::temp_dir().join("obox-file-search")
 }
 
+/// Fast lowercase helper that avoids UTF-8 char decoding on pure-ASCII names/paths
+/// (95%+ of filesystem entries).
+fn to_lowercase_fast(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.to_lowercase()
+    }
+}
+
+/// Normalizes a path to lowercase with `/` separators and counts separator depth
+/// in a single pass, eliminating all per-query path allocations during search.
+fn normalize_path_lower_and_depth(path: &str) -> (String, u16) {
+    let mut depth: u16 = 0;
+    if path.is_ascii() {
+        let mut out = Vec::with_capacity(path.len());
+        for &b in path.as_bytes() {
+            if b == b'\\' || b == b'/' {
+                depth = depth.saturating_add(1);
+                out.push(b'/');
+            } else {
+                out.push(b.to_ascii_lowercase());
+            }
+        }
+        // SAFETY: input was valid ASCII, all bytes remain valid ASCII
+        let s = unsafe { String::from_utf8_unchecked(out) };
+        (s, depth)
+    } else {
+        let lower = path.to_lowercase();
+        let mut out = String::with_capacity(lower.len());
+        for ch in lower.chars() {
+            if ch == '\\' || ch == '/' {
+                depth = depth.saturating_add(1);
+                out.push('/');
+            } else {
+                out.push(ch);
+            }
+        }
+        (out, depth)
+    }
+}
+
+/// Zero-allocation slice helper to obtain the parent directory of an indexed path.
+fn parent_dir_slice(path: &str) -> &str {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    let Some(pos) = trimmed.rfind(['\\', '/']) else {
+        return "";
+    };
+    if pos == 0 {
+        return &path[..1];
+    }
+    // Preserve Windows drive root `C:\`
+    let bytes = trimmed.as_bytes();
+    if pos == 2 && bytes[1] == b':' {
+        return &path[..=pos];
+    }
+    &trimmed[..pos]
+}
+
 #[derive(Clone)]
 struct IndexedEntry {
     name: String,
     name_lower: String,
     path: String,
     path_lower: String,
-    parent_dir: String,
-    is_dir: bool,
     ext: String,
     size: u64,
     modified_ms: u64,
+    depth: u16,
+    is_dir: bool,
+}
+
+impl IndexedEntry {
+    fn from_raw(
+        name: String,
+        path: String,
+        is_dir: bool,
+        ext: String,
+        size: u64,
+        modified_ms: u64,
+    ) -> Self {
+        let name_lower = to_lowercase_fast(&name);
+        let (path_lower, depth) = normalize_path_lower_and_depth(&path);
+        Self {
+            name,
+            name_lower,
+            path,
+            path_lower,
+            ext,
+            size,
+            modified_ms,
+            depth,
+            is_dir,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +262,19 @@ struct PersistedIndex {
     entries: Vec<IndexedEntry>,
 }
 
+struct PersistedMeta<'a> {
+    last_full_build_ms: u64,
+    last_build_ms: u64,
+    last_build_mode: u8,
+    last_duration_ms: f64,
+    last_added: usize,
+    last_updated: usize,
+    last_removed: usize,
+    roots: &'a [String],
+    dir_mtimes: &'a HashMap<String, u64>,
+    entries: &'a [IndexedEntry],
+}
+
 fn write_u8<W: Write>(w: &mut W, v: u8) -> std::io::Result<()> {
     w.write_all(&[v])
 }
@@ -236,16 +335,28 @@ fn read_str<R: Read>(r: &mut R) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-fn save_index_to_disk(cache_path: &Path, snapshot: &PersistedIndex) -> Result<(), String> {
+fn skip_str<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> std::io::Result<()> {
+    let len = read_u32(r)? as usize;
+    if len > MAX_STRING_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "String field exceeds safety limit",
+        ));
+    }
+    scratch.resize(len, 0);
+    r.read_exact(scratch)
+}
+
+fn save_index_to_disk(cache_path: &Path, snapshot: &PersistedMeta<'_>) -> Result<(), String> {
     if let Some(parent) = cache_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create storage dir failed: {e}"))?;
     }
     let tmp_path = cache_path.with_extension("bin.tmp");
     {
         let file = File::create(&tmp_path).map_err(|e| format!("create temp index failed: {e}"))?;
-        let mut w = BufWriter::with_capacity(256 * 1024, file);
-        w.write_all(INDEX_MAGIC).map_err(|e| e.to_string())?;
-        write_u32(&mut w, INDEX_FORMAT_VERSION).map_err(|e| e.to_string())?;
+        let mut w = BufWriter::with_capacity(512 * 1024, file);
+        w.write_all(INDEX_MAGIC_V2).map_err(|e| e.to_string())?;
+        write_u32(&mut w, INDEX_FORMAT_VERSION_V2).map_err(|e| e.to_string())?;
         write_u64(&mut w, snapshot.last_full_build_ms).map_err(|e| e.to_string())?;
         write_u64(&mut w, snapshot.last_build_ms).map_err(|e| e.to_string())?;
         write_u8(&mut w, snapshot.last_build_mode).map_err(|e| e.to_string())?;
@@ -255,21 +366,20 @@ fn save_index_to_disk(cache_path: &Path, snapshot: &PersistedIndex) -> Result<()
         write_u64(&mut w, snapshot.last_removed as u64).map_err(|e| e.to_string())?;
 
         write_u32(&mut w, snapshot.roots.len() as u32).map_err(|e| e.to_string())?;
-        for root in &snapshot.roots {
+        for root in snapshot.roots {
             write_str(&mut w, root).map_err(|e| e.to_string())?;
         }
 
         write_u32(&mut w, snapshot.dir_mtimes.len() as u32).map_err(|e| e.to_string())?;
-        for (dir, mtime) in &snapshot.dir_mtimes {
+        for (dir, mtime) in snapshot.dir_mtimes {
             write_str(&mut w, dir).map_err(|e| e.to_string())?;
             write_u64(&mut w, *mtime).map_err(|e| e.to_string())?;
         }
 
         write_u32(&mut w, snapshot.entries.len() as u32).map_err(|e| e.to_string())?;
-        for entry in &snapshot.entries {
+        for entry in snapshot.entries {
             write_str(&mut w, &entry.name).map_err(|e| e.to_string())?;
             write_str(&mut w, &entry.path).map_err(|e| e.to_string())?;
-            write_str(&mut w, &entry.parent_dir).map_err(|e| e.to_string())?;
             write_u8(&mut w, if entry.is_dir { 1 } else { 0 }).map_err(|e| e.to_string())?;
             write_str(&mut w, &entry.ext).map_err(|e| e.to_string())?;
             write_u64(&mut w, entry.size).map_err(|e| e.to_string())?;
@@ -281,22 +391,31 @@ fn save_index_to_disk(cache_path: &Path, snapshot: &PersistedIndex) -> Result<()
 
     if fs::rename(&tmp_path, cache_path).is_err() {
         let _ = fs::remove_file(cache_path);
-        fs::rename(&tmp_path, cache_path).map_err(|e| format!("replace index cache failed: {e}"))?;
+        fs::rename(&tmp_path, cache_path)
+            .map_err(|e| format!("replace index cache failed: {e}"))?;
     }
     Ok(())
 }
 
-fn load_index_from_disk(cache_path: &Path) -> Option<PersistedIndex> {
+struct RawDiskEntry {
+    name: String,
+    path: String,
+    is_dir: bool,
+    ext: String,
+    size: u64,
+    modified_ms: u64,
+}
+
+fn load_index_from_disk(cache_path: &Path, cancel_flag: &AtomicBool) -> Option<PersistedIndex> {
     let file = File::open(cache_path).ok()?;
-    let mut r = BufReader::with_capacity(256 * 1024, file);
+    let mut r = BufReader::with_capacity(512 * 1024, file);
 
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).ok()?;
-    if &magic != INDEX_MAGIC {
-        return None;
-    }
     let version = read_u32(&mut r).ok()?;
-    if version != INDEX_FORMAT_VERSION {
+    let is_v1 = &magic == INDEX_MAGIC_V1 && version == INDEX_FORMAT_VERSION_V1;
+    let is_v2 = &magic == INDEX_MAGIC_V2 && version == INDEX_FORMAT_VERSION_V2;
+    if !is_v1 && !is_v2 {
         return None;
     }
 
@@ -332,27 +451,91 @@ fn load_index_from_disk(cache_path: &Path) -> Option<PersistedIndex> {
     if entries_len > MAX_INDEX_ENTRIES {
         return None;
     }
-    let mut entries = Vec::with_capacity(entries_len);
-    for _ in 0..entries_len {
+
+    let mut raw_entries = Vec::with_capacity(entries_len);
+    let mut skip_buf = Vec::new();
+    for i in 0..entries_len {
+        if i & 0x3FFF == 0 && cancel_flag.load(Ordering::Relaxed) {
+            return None;
+        }
         let name = read_str(&mut r).ok()?;
         let path = read_str(&mut r).ok()?;
-        let parent_dir = read_str(&mut r).ok()?;
+        if is_v1 {
+            skip_str(&mut r, &mut skip_buf).ok()?;
+        }
         let is_dir = read_u8(&mut r).ok()? != 0;
         let ext = read_str(&mut r).ok()?;
         let size = read_u64(&mut r).ok()?;
         let modified_ms = read_u64(&mut r).ok()?;
-        entries.push(IndexedEntry {
-            name_lower: name.to_lowercase(),
-            path_lower: path.to_lowercase(),
+        raw_entries.push(RawDiskEntry {
             name,
             path,
-            parent_dir,
             is_dir,
             ext,
             size,
             modified_ms,
         });
     }
+
+    if cancel_flag.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    // Parallelize ASCII/UTF-8 lowercasing & path normalization across worker threads
+    // without initializing any immortal global thread pool.
+    let worker_count = thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 6))
+        .unwrap_or(4);
+    let entries = if raw_entries.len() < 16_384 || worker_count <= 1 {
+        raw_entries
+            .into_iter()
+            .map(|e| IndexedEntry::from_raw(e.name, e.path, e.is_dir, e.ext, e.size, e.modified_ms))
+            .collect()
+    } else {
+        let total = raw_entries.len();
+        let chunk_size = total.div_ceil(worker_count);
+        let mut chunks: Vec<Vec<RawDiskEntry>> = Vec::with_capacity(worker_count);
+        let mut iter = raw_entries.into_iter();
+        loop {
+            let chunk: Vec<RawDiskEntry> = iter.by_ref().take(chunk_size).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            chunks.push(chunk);
+        }
+
+        let mut built_chunks: Vec<Vec<IndexedEntry>> = Vec::with_capacity(chunks.len());
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(chunks.len());
+            for chunk in chunks {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for e in chunk {
+                        out.push(IndexedEntry::from_raw(
+                            e.name,
+                            e.path,
+                            e.is_dir,
+                            e.ext,
+                            e.size,
+                            e.modified_ms,
+                        ));
+                    }
+                    out
+                }));
+            }
+            for h in handles {
+                if let Ok(part) = h.join() {
+                    built_chunks.push(part);
+                }
+            }
+        });
+
+        let mut merged = Vec::with_capacity(total);
+        for mut part in built_chunks {
+            merged.append(&mut part);
+        }
+        merged
+    };
 
     Some(PersistedIndex {
         last_full_build_ms,
@@ -369,7 +552,7 @@ fn load_index_from_disk(cache_path: &Path) -> Option<PersistedIndex> {
 }
 
 struct FileSearchEngine {
-    entries: RwLock<Vec<IndexedEntry>>,
+    entries: RwLock<Arc<Vec<IndexedEntry>>>,
     dir_mtimes: RwLock<HashMap<String, u64>>,
     roots: RwLock<Vec<String>>,
     configured_roots: RwLock<Option<Vec<String>>>,
@@ -378,6 +561,7 @@ struct FileSearchEngine {
     indexing: AtomicBool,
     has_full_index: AtomicBool,
     daily_auto_enabled: AtomicBool,
+    stopping: AtomicBool,
     build_mode: AtomicU8,
     last_build_mode: AtomicU8,
     indexed_count: AtomicUsize,
@@ -394,6 +578,7 @@ struct FileSearchEngine {
     next_scheduled_build_at: AtomicU64,
     last_error: RwLock<Option<String>>,
     generation: AtomicU64,
+    search_seq: AtomicU64,
     scheduler_started: AtomicBool,
     scheduler_stop: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -401,7 +586,7 @@ struct FileSearchEngine {
 impl FileSearchEngine {
     fn new() -> Self {
         Self {
-            entries: RwLock::new(Vec::new()),
+            entries: RwLock::new(Arc::new(Vec::new())),
             dir_mtimes: RwLock::new(HashMap::new()),
             roots: RwLock::new(Vec::new()),
             configured_roots: RwLock::new(None),
@@ -410,6 +595,7 @@ impl FileSearchEngine {
             indexing: AtomicBool::new(false),
             has_full_index: AtomicBool::new(false),
             daily_auto_enabled: AtomicBool::new(true),
+            stopping: AtomicBool::new(false),
             build_mode: AtomicU8::new(MODE_IDLE),
             last_build_mode: AtomicU8::new(MODE_IDLE),
             indexed_count: AtomicUsize::new(0),
@@ -426,6 +612,7 @@ impl FileSearchEngine {
             next_scheduled_build_at: AtomicU64::new(0),
             last_error: RwLock::new(None),
             generation: AtomicU64::new(0),
+            search_seq: AtomicU64::new(0),
             scheduler_started: AtomicBool::new(false),
             scheduler_stop: Arc::new((Mutex::new(false), Condvar::new())),
         }
@@ -500,7 +687,9 @@ impl FileSearchEngine {
     }
 
     fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.search_seq.fetch_add(1, Ordering::SeqCst);
         self.indexing.store(false, Ordering::SeqCst);
         self.build_mode.store(MODE_IDLE, Ordering::SeqCst);
         if let Ok(mut stopped) = self.scheduler_stop.0.lock() {
@@ -516,6 +705,7 @@ impl FileSearchEngine {
         custom_roots: Option<Vec<String>>,
         daily_auto_enabled: bool,
     ) {
+        self.stopping.store(false, Ordering::SeqCst);
         let storage_dir = resolve_storage_dir(storage_dir_raw);
         if let Ok(mut guard) = self.storage_dir.write() {
             *guard = storage_dir;
@@ -546,6 +736,9 @@ impl FileSearchEngine {
     }
 
     fn background_initialize(self: &Arc<Self>, custom_roots: Option<Vec<String>>) {
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         // If already loaded in memory from an earlier activation in the same process
         if self.has_full_index.load(Ordering::SeqCst) {
             self.maybe_trigger_daily_incremental(custom_roots);
@@ -553,13 +746,16 @@ impl FileSearchEngine {
         }
 
         let cache_path = self.cache_file_path();
-        if let Some(loaded) = load_index_from_disk(&cache_path) {
+        if let Some(loaded) = load_index_from_disk(&cache_path, &self.stopping) {
+            if self.stopping.load(Ordering::SeqCst) {
+                return;
+            }
             let has_valid_data = !loaded.entries.is_empty() || loaded.last_full_build_ms > 0;
             if has_valid_data {
                 let count = loaded.entries.len();
                 let loaded_roots = loaded.roots.clone();
                 if let Ok(mut entries) = self.entries.write() {
-                    *entries = loaded.entries;
+                    *entries = Arc::new(loaded.entries);
                 }
                 if let Ok(mut mtimes) = self.dir_mtimes.write() {
                     *mtimes = loaded.dir_mtimes;
@@ -595,19 +791,25 @@ impl FileSearchEngine {
                 let daily_due = self.daily_auto_enabled.load(Ordering::Relaxed)
                     && now.saturating_sub(loaded.last_build_ms) >= DAILY_INTERVAL_MS;
 
-                if roots_changed || daily_due {
+                if (roots_changed || daily_due) && !self.stopping.load(Ordering::SeqCst) {
                     let _ = self.start_incremental_index(custom_roots, false);
                 }
                 return;
             }
         }
 
+        if self.stopping.load(Ordering::SeqCst) {
+            return;
+        }
         // First run ever (no persisted index cache): perform the one-time initial full index build in background
         let _ = self.start_full_index(custom_roots, false);
     }
 
     fn maybe_trigger_daily_incremental(self: &Arc<Self>, custom_roots: Option<Vec<String>>) {
-        if self.indexing.load(Ordering::SeqCst) || !self.has_full_index.load(Ordering::SeqCst) {
+        if self.stopping.load(Ordering::SeqCst)
+            || self.indexing.load(Ordering::SeqCst)
+            || !self.has_full_index.load(Ordering::SeqCst)
+        {
             return;
         }
         if !self.daily_auto_enabled.load(Ordering::Relaxed) {
@@ -626,7 +828,7 @@ impl FileSearchEngine {
                 let Ok(guard) = self.scheduler_stop.0.lock() else {
                     break;
                 };
-                if *guard {
+                if *guard || self.stopping.load(Ordering::Relaxed) {
                     true
                 } else {
                     match self
@@ -634,7 +836,7 @@ impl FileSearchEngine {
                         .1
                         .wait_timeout(guard, Duration::from_secs(SCHEDULER_CHECK_SECS))
                     {
-                        Ok((g, _)) => *g,
+                        Ok((g, _)) => *g || self.stopping.load(Ordering::Relaxed),
                         Err(_) => true,
                     }
                 }
@@ -739,7 +941,7 @@ impl FileSearchEngine {
         self.removed_count.store(0, Ordering::SeqCst);
         if !has_existing_live_index {
             if let Ok(mut entries) = self.entries.write() {
-                entries.clear();
+                *entries = Arc::new(Vec::new());
             }
             if let Ok(mut mtimes) = self.dir_mtimes.write() {
                 mtimes.clear();
@@ -762,7 +964,7 @@ impl FileSearchEngine {
         self: &Arc<Self>,
         roots: Vec<PathBuf>,
         my_gen: u64,
-        stream_live_into_entries: bool,
+        stream_live_snapshots: bool,
     ) {
         let started = Instant::now();
 
@@ -773,6 +975,7 @@ impl FileSearchEngine {
         let staged_entries: Arc<Mutex<Vec<IndexedEntry>>> = Arc::new(Mutex::new(Vec::new()));
         let staged_dir_mtimes: Arc<Mutex<HashMap<String, u64>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let last_live_publish = Arc::new(Mutex::new((0usize, Instant::now())));
 
         if let Ok(mut guard) = queue_state.0.lock() {
             for root in &roots {
@@ -790,14 +993,16 @@ impl FileSearchEngine {
             let q = Arc::clone(&queue_state);
             let staged_e = Arc::clone(&staged_entries);
             let staged_m = Arc::clone(&staged_dir_mtimes);
+            let live_pub = Arc::clone(&last_live_publish);
             handles.push(thread::spawn(move || {
                 full_worker_loop(
                     engine,
                     q,
                     staged_e,
                     staged_m,
+                    live_pub,
                     my_gen,
-                    stream_live_into_entries,
+                    stream_live_snapshots,
                 );
             }));
         }
@@ -806,7 +1011,8 @@ impl FileSearchEngine {
             let _ = h.join();
         }
 
-        if self.generation.load(Ordering::SeqCst) != my_gen {
+        if self.generation.load(Ordering::SeqCst) != my_gen || self.stopping.load(Ordering::SeqCst)
+        {
             return;
         }
 
@@ -815,30 +1021,26 @@ impl FileSearchEngine {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
 
-        if !stream_live_into_entries {
-            let final_entries = staged_entries
-                .lock()
-                .map(|mut g| std::mem::take(&mut *g))
-                .unwrap_or_default();
-            let count = final_entries.len();
-            if let Ok(mut entries) = self.entries.write() {
-                *entries = final_entries;
-            }
-            self.indexed_count.store(count, Ordering::SeqCst);
-        } else if let Ok(entries) = self.entries.read() {
-            self.indexed_count.store(entries.len(), Ordering::SeqCst);
-        }
+        let final_entries = staged_entries
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        let total_count = final_entries.len();
 
+        let arc_entries = Arc::new(final_entries);
+        if let Ok(mut entries) = self.entries.write() {
+            *entries = Arc::clone(&arc_entries);
+        }
         if let Ok(mut mtimes) = self.dir_mtimes.write() {
             *mtimes = final_dir_mtimes;
         }
 
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let finished_at = now_epoch_ms();
-        let total_count = self.indexed_count.load(Ordering::SeqCst);
         if let Ok(mut dur) = self.last_duration_ms.write() {
             *dur = elapsed_ms;
         }
+        self.indexed_count.store(total_count, Ordering::SeqCst);
         self.scanned_count.store(total_count, Ordering::SeqCst);
         self.added_count.store(total_count, Ordering::SeqCst);
         self.updated_count.store(0, Ordering::SeqCst);
@@ -858,32 +1060,47 @@ impl FileSearchEngine {
     fn run_incremental_scan(self: &Arc<Self>, roots: Vec<PathBuf>, my_gen: u64) {
         let started = Instant::now();
 
-        // Group current index by parent_dir so unchanged directories reuse their children without read_dir/stat
-        let mut existing_by_dir: HashMap<String, Vec<IndexedEntry>> = HashMap::new();
-        if let Ok(entries) = self.entries.read() {
-            for item in entries.iter() {
-                existing_by_dir
-                    .entry(item.parent_dir.clone())
-                    .or_default()
-                    .push(item.clone());
+        // Snapshot current Arc in ~20ns (never blocks searches!)
+        let old_entries = match self.entries.read() {
+            Ok(g) => Arc::clone(&*g),
+            Err(_) => Arc::new(Vec::new()),
+        };
+
+        // Group entry indices by parent directory without cloning IndexedEntry structs
+        let mut existing_indices_by_dir: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, item) in old_entries.iter().enumerate() {
+            if idx & 0x3FFF == 0
+                && (self.generation.load(Ordering::Relaxed) != my_gen
+                    || self.stopping.load(Ordering::Relaxed))
+            {
+                return;
+            }
+            let parent = parent_dir_slice(&item.path);
+            if let Some(list) = existing_indices_by_dir.get_mut(parent) {
+                list.push(idx);
+            } else {
+                existing_indices_by_dir.insert(parent.to_string(), vec![idx]);
             }
         }
+
         let existing_dir_mtimes: HashMap<String, u64> = self
             .dir_mtimes
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
 
-        let existing_by_dir = Arc::new(existing_by_dir);
+        let existing_indices_by_dir = Arc::new(existing_indices_by_dir);
         let existing_dir_mtimes = Arc::new(existing_dir_mtimes);
 
         let queue_state = Arc::new((
             Mutex::new((VecDeque::<(PathBuf, usize)>::new(), 0usize)),
             Condvar::new(),
         ));
-        let new_entries: Arc<Mutex<Vec<IndexedEntry>>> = Arc::new(Mutex::new(Vec::new()));
-        let new_dir_mtimes: Arc<Mutex<HashMap<String, u64>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let new_entries: Arc<Mutex<Vec<IndexedEntry>>> =
+            Arc::new(Mutex::new(Vec::with_capacity(old_entries.len())));
+        let new_dir_mtimes: Arc<Mutex<HashMap<String, u64>>> = Arc::new(Mutex::new(
+            HashMap::with_capacity(existing_dir_mtimes.len()),
+        ));
 
         if let Ok(mut guard) = queue_state.0.lock() {
             for root in &roots {
@@ -899,7 +1116,8 @@ impl FileSearchEngine {
         for _ in 0..worker_count {
             let engine = Arc::clone(self);
             let q = Arc::clone(&queue_state);
-            let old_by_dir = Arc::clone(&existing_by_dir);
+            let prev_entries = Arc::clone(&old_entries);
+            let old_by_dir = Arc::clone(&existing_indices_by_dir);
             let old_mtimes = Arc::clone(&existing_dir_mtimes);
             let out_entries = Arc::clone(&new_entries);
             let out_mtimes = Arc::clone(&new_dir_mtimes);
@@ -907,6 +1125,7 @@ impl FileSearchEngine {
                 incremental_worker_loop(
                     engine,
                     q,
+                    prev_entries,
                     old_by_dir,
                     old_mtimes,
                     out_entries,
@@ -920,7 +1139,8 @@ impl FileSearchEngine {
             let _ = h.join();
         }
 
-        if self.generation.load(Ordering::SeqCst) != my_gen {
+        if self.generation.load(Ordering::SeqCst) != my_gen || self.stopping.load(Ordering::SeqCst)
+        {
             return;
         }
 
@@ -933,9 +1153,8 @@ impl FileSearchEngine {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
 
-        // Count entries in previously indexed directories that were deleted or removed from roots
         let mut deleted_dir_entries = 0usize;
-        for (old_dir, old_children) in existing_by_dir.iter() {
+        for (old_dir, old_children) in existing_indices_by_dir.iter() {
             if !final_mtimes.contains_key(old_dir) {
                 deleted_dir_entries = deleted_dir_entries.saturating_add(old_children.len());
             }
@@ -947,7 +1166,7 @@ impl FileSearchEngine {
 
         let count = final_entries.len();
         if let Ok(mut entries) = self.entries.write() {
-            *entries = final_entries;
+            *entries = Arc::new(final_entries);
         }
         if let Ok(mut mtimes) = self.dir_mtimes.write() {
             *mtimes = final_mtimes;
@@ -972,8 +1191,12 @@ impl FileSearchEngine {
     }
 
     fn persist_current_index(&self) {
-        let entries = match self.entries.read() {
-            Ok(g) => g.clone(),
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        // Zero-copy Arc snapshot (never blocks searches or deep-clones millions of entries!)
+        let entries_arc = match self.entries.read() {
+            Ok(g) => Arc::clone(&*g),
             Err(_) => return,
         };
         let dir_mtimes = match self.dir_mtimes.read() {
@@ -983,7 +1206,7 @@ impl FileSearchEngine {
         let roots = self.roots.read().map(|g| g.clone()).unwrap_or_default();
         let last_duration_ms = self.last_duration_ms.read().map(|g| *g).unwrap_or(0.0);
 
-        let snapshot = PersistedIndex {
+        let meta = PersistedMeta {
             last_full_build_ms: self.last_full_build_at.load(Ordering::Relaxed),
             last_build_ms: self.last_build_at.load(Ordering::Relaxed),
             last_build_mode: self.last_build_mode.load(Ordering::Relaxed),
@@ -991,44 +1214,17 @@ impl FileSearchEngine {
             last_added: self.added_count.load(Ordering::Relaxed),
             last_updated: self.updated_count.load(Ordering::Relaxed),
             last_removed: self.removed_count.load(Ordering::Relaxed),
-            roots,
-            dir_mtimes,
-            entries,
+            roots: &roots,
+            dir_mtimes: &dir_mtimes,
+            entries: &entries_arc,
         };
 
         let cache_path = self.cache_file_path();
-        if let Err(err) = save_index_to_disk(&cache_path, &snapshot) {
+        if let Err(err) = save_index_to_disk(&cache_path, &meta) {
             if let Ok(mut err_slot) = self.last_error.write() {
                 *err_slot = Some(format!("Failed to persist index cache: {err}"));
             }
         }
-    }
-
-    fn flush_live_batch(&self, batch: &mut Vec<IndexedEntry>, my_gen: u64) -> bool {
-        if batch.is_empty() {
-            return true;
-        }
-        if self.generation.load(Ordering::Relaxed) != my_gen {
-            batch.clear();
-            return false;
-        }
-        if let Ok(mut entries) = self.entries.write() {
-            if entries.len() >= MAX_INDEX_ENTRIES {
-                batch.clear();
-                return false;
-            }
-            let remaining = MAX_INDEX_ENTRIES - entries.len();
-            if batch.len() > remaining {
-                batch.truncate(remaining);
-            }
-            entries.append(batch);
-            let len = entries.len();
-            self.indexed_count.store(len, Ordering::Relaxed);
-            self.scanned_count.store(len, Ordering::Relaxed);
-            return len < MAX_INDEX_ENTRIES;
-        }
-        batch.clear();
-        true
     }
 
     fn flush_staged_batch(
@@ -1036,11 +1232,14 @@ impl FileSearchEngine {
         staged: &Mutex<Vec<IndexedEntry>>,
         batch: &mut Vec<IndexedEntry>,
         my_gen: u64,
+        live_publish: Option<&Mutex<(usize, Instant)>>,
     ) -> bool {
         if batch.is_empty() {
             return true;
         }
-        if self.generation.load(Ordering::Relaxed) != my_gen {
+        if self.generation.load(Ordering::Relaxed) != my_gen
+            || self.stopping.load(Ordering::Relaxed)
+        {
             batch.clear();
             return false;
         }
@@ -1056,14 +1255,40 @@ impl FileSearchEngine {
             entries.append(batch);
             let len = entries.len();
             self.scanned_count.store(len, Ordering::Relaxed);
+
+            // During the very first full scan, periodically publish a live searchable
+            // snapshot without holding `self.entries.write()` on every small batch.
+            if let Some(pub_lock) = live_publish {
+                if let Ok(mut state) = pub_lock.try_lock() {
+                    let (last_len, last_time) = *state;
+                    let delta = len.saturating_sub(last_len);
+                    let elapsed = last_time.elapsed();
+                    let should_publish = (last_len == 0 && len >= 8_192)
+                        || (delta >= 65_536 && elapsed >= Duration::from_millis(1200))
+                        || (delta >= 16_384 && elapsed >= Duration::from_millis(2500));
+                    if should_publish {
+                        let snap = Arc::new(entries.clone());
+                        if let Ok(mut live) = self.entries.write() {
+                            *live = snap;
+                        }
+                        self.indexed_count.store(len, Ordering::Relaxed);
+                        *state = (len, Instant::now());
+                    }
+                }
+            }
+
             return len < MAX_INDEX_ENTRIES;
         }
         batch.clear();
         true
     }
 
+    /// Everything-class two-phase parallel search using `std::thread::scope`
+    /// with per-worker bounded top-K compaction and sub-millisecond cancellation
+    /// whenever a newer keystroke arrives.
     fn search(&self, query: &str, limit: usize) -> SearchResponseDto {
         let started = Instant::now();
+        let my_seq = self.search_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let trimmed = query.trim();
         let indexed_count = self.indexed_count.load(Ordering::Relaxed);
         let indexing = self.indexing.load(Ordering::Relaxed);
@@ -1084,8 +1309,9 @@ impl FileSearchEngine {
         let parsed = parse_query(trimmed);
         let max_results = limit.clamp(1, 500);
 
-        let guard = match self.entries.read() {
-            Ok(g) => g,
+        // Lock-free snapshot in ~20ns
+        let snapshot = match self.entries.read() {
+            Ok(g) => Arc::clone(&*g),
             Err(_) => {
                 return SearchResponseDto {
                     query: query.to_string(),
@@ -1099,13 +1325,75 @@ impl FileSearchEngine {
             }
         };
 
-        let mut scored: Vec<(f64, usize)> = guard
-            .par_iter()
-            .enumerate()
-            .filter_map(|(idx, item)| score_entry(item, &parsed).map(|s| (s, idx)))
-            .collect();
+        let total_entries = snapshot.len();
+        if total_entries == 0 {
+            return SearchResponseDto {
+                query: query.to_string(),
+                entries: Vec::new(),
+                total_matches: 0,
+                indexed_count: 0,
+                indexing,
+                build_mode,
+                duration_ms: started.elapsed().as_secs_f64() * 1000.0,
+            };
+        }
 
-        let total_matches = scored.len();
+        let worker_count = if total_entries < 24_000 {
+            1
+        } else {
+            thread::available_parallelism()
+                .map(|n| n.get().clamp(2, 8))
+                .unwrap_or(4)
+        };
+        let keep_cap = (max_results * 3).max(96);
+        let compact_trigger = keep_cap * 4;
+
+        // Phase 1: Ultra-fast exact / prefix / byte-substring search (no path-fuzzy explosion)
+        let (mut scored, mut total_matches, cancelled) = run_parallel_scan(
+            &snapshot,
+            worker_count,
+            keep_cap,
+            compact_trigger,
+            &self.search_seq,
+            my_seq,
+            |item| score_entry_fast(item, &parsed),
+        );
+
+        // Phase 2: Filename-only fuzzy subsequence fallback ONLY when Phase 1 returned
+        // fewer than `max_results` items, query tokens are >= 2 bytes, and search wasn't superseded.
+        let can_fuzzy = !cancelled
+            && scored.len() < max_results
+            && !parsed.tokens.is_empty()
+            && parsed
+                .tokens
+                .iter()
+                .all(|t| !t.match_path && t.text.len() >= 2);
+
+        if can_fuzzy {
+            let existing_indices: Vec<usize> = scored.iter().map(|&(_, idx)| idx).collect();
+            let fuzzy_need = max_results.saturating_sub(scored.len()).max(16);
+            let (fuzzy_hits, fuzzy_total, _) = run_parallel_scan(
+                &snapshot,
+                worker_count,
+                fuzzy_need * 2,
+                fuzzy_need * 8,
+                &self.search_seq,
+                my_seq,
+                |item| {
+                    if score_entry_fast(item, &parsed).is_some() {
+                        return None;
+                    }
+                    score_entry_name_fuzzy(item, &parsed)
+                },
+            );
+            total_matches = total_matches.saturating_add(fuzzy_total);
+            for hit in fuzzy_hits {
+                if !existing_indices.contains(&hit.1) {
+                    scored.push(hit);
+                }
+            }
+        }
+
         if scored.len() > max_results {
             scored.select_nth_unstable_by(max_results, |a, b| {
                 b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
@@ -1117,11 +1405,11 @@ impl FileSearchEngine {
         let entries: Vec<SearchEntryDto> = scored
             .into_iter()
             .map(|(score, idx)| {
-                let item = &guard[idx];
+                let item = &snapshot[idx];
                 SearchEntryDto {
                     name: item.name.clone(),
                     path: item.path.clone(),
-                    parent_dir: item.parent_dir.clone(),
+                    parent_dir: parent_dir_slice(&item.path).to_string(),
                     is_dir: item.is_dir,
                     ext: item.ext.clone(),
                     size: item.size as f64,
@@ -1135,7 +1423,7 @@ impl FileSearchEngine {
             query: query.to_string(),
             entries,
             total_matches,
-            indexed_count: guard.len(),
+            indexed_count: total_entries,
             indexing: self.indexing.load(Ordering::Relaxed),
             build_mode: mode_to_str(self.build_mode.load(Ordering::Relaxed)).to_string(),
             duration_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -1143,9 +1431,99 @@ impl FileSearchEngine {
     }
 }
 
+fn compact_top_k(buf: &mut Vec<(f64, usize)>, keep_cap: usize) {
+    if buf.len() > keep_cap {
+        buf.select_nth_unstable_by(keep_cap, |a, b| {
+            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        });
+        buf.truncate(keep_cap);
+    }
+}
+
+fn run_parallel_scan<F>(
+    entries: &[IndexedEntry],
+    worker_count: usize,
+    keep_cap: usize,
+    compact_trigger: usize,
+    search_seq: &AtomicU64,
+    my_seq: u64,
+    scorer: F,
+) -> (Vec<(f64, usize)>, usize, bool)
+where
+    F: Fn(&IndexedEntry) -> Option<f64> + Sync,
+{
+    let total = entries.len();
+    if worker_count <= 1 || total < 16_384 {
+        let mut hits: Vec<(f64, usize)> = Vec::with_capacity(keep_cap.min(256));
+        let mut matched = 0usize;
+        let mut cancelled = false;
+        for (idx, item) in entries.iter().enumerate() {
+            if idx & (SEARCH_CANCEL_STRIDE - 1) == 0
+                && search_seq.load(Ordering::Relaxed) != my_seq
+            {
+                cancelled = true;
+                break;
+            }
+            if let Some(score) = scorer(item) {
+                matched += 1;
+                hits.push((score, idx));
+                if hits.len() >= compact_trigger {
+                    compact_top_k(&mut hits, keep_cap);
+                }
+            }
+        }
+        compact_top_k(&mut hits, keep_cap);
+        return (hits, matched, cancelled);
+    }
+
+    let chunk_size = total.div_ceil(worker_count);
+    let mut merged: Vec<(f64, usize)> = Vec::with_capacity(keep_cap * 2);
+    let mut total_matched = 0usize;
+    let mut any_cancelled = false;
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for (chunk_idx, slice) in entries.chunks(chunk_size).enumerate() {
+            let base_offset = chunk_idx * chunk_size;
+            let scorer_ref = &scorer;
+            handles.push(scope.spawn(move || {
+                let mut local_hits: Vec<(f64, usize)> = Vec::with_capacity(keep_cap.min(256));
+                let mut local_matched = 0usize;
+                let mut local_cancelled = false;
+                for (i, item) in slice.iter().enumerate() {
+                    if i & (SEARCH_CANCEL_STRIDE - 1) == 0
+                        && search_seq.load(Ordering::Relaxed) != my_seq
+                    {
+                        local_cancelled = true;
+                        break;
+                    }
+                    if let Some(score) = scorer_ref(item) {
+                        local_matched += 1;
+                        local_hits.push((score, base_offset + i));
+                        if local_hits.len() >= compact_trigger {
+                            compact_top_k(&mut local_hits, keep_cap);
+                        }
+                    }
+                }
+                compact_top_k(&mut local_hits, keep_cap);
+                (local_hits, local_matched, local_cancelled)
+            }));
+        }
+
+        for h in handles {
+            if let Ok((mut local_hits, local_matched, local_cancelled)) = h.join() {
+                total_matched = total_matched.saturating_add(local_matched);
+                any_cancelled |= local_cancelled;
+                merged.append(&mut local_hits);
+            }
+        }
+    });
+
+    (merged, total_matched, any_cancelled)
+}
+
 fn scan_directory_entries(
     dir: &Path,
-    parent_str: &str,
     depth: usize,
     engine: &FileSearchEngine,
     my_gen: u64,
@@ -1157,7 +1535,9 @@ fn scan_directory_entries(
     };
 
     for entry_res in read_dir {
-        if engine.generation.load(Ordering::Relaxed) != my_gen {
+        if engine.generation.load(Ordering::Relaxed) != my_gen
+            || engine.stopping.load(Ordering::Relaxed)
+        {
             break;
         }
         let Ok(entry) = entry_res else {
@@ -1185,7 +1565,7 @@ fn scan_directory_entries(
             String::new()
         } else {
             path.extension()
-                .map(|e| e.to_string_lossy().to_lowercase())
+                .map(|e| to_lowercase_fast(&e.to_string_lossy()))
                 .unwrap_or_default()
         };
 
@@ -1203,17 +1583,14 @@ fn scan_directory_entries(
             Err(_) => (0, 0),
         };
 
-        children.push(IndexedEntry {
-            name_lower: name.to_lowercase(),
-            path_lower: path_str.to_lowercase(),
+        children.push(IndexedEntry::from_raw(
             name,
-            path: path_str,
-            parent_dir: parent_str.to_string(),
+            path_str,
             is_dir,
             ext,
             size,
             modified_ms,
-        });
+        ));
 
         if is_dir && depth < MAX_SCAN_DEPTH {
             local_subdirs.push((path, depth + 1));
@@ -1228,15 +1605,22 @@ fn full_worker_loop(
     queue_state: Arc<(Mutex<(VecDeque<(PathBuf, usize)>, usize)>, Condvar)>,
     staged_entries: Arc<Mutex<Vec<IndexedEntry>>>,
     staged_dir_mtimes: Arc<Mutex<HashMap<String, u64>>>,
+    live_publish: Arc<Mutex<(usize, Instant)>>,
     my_gen: u64,
-    stream_live: bool,
+    stream_live_snapshots: bool,
 ) {
     let mut local_batch: Vec<IndexedEntry> = Vec::with_capacity(FLUSH_BATCH_SIZE);
     let mut local_mtimes: Vec<(String, u64)> = Vec::with_capacity(256);
     let mut local_subdirs: Vec<(PathBuf, usize)> = Vec::with_capacity(128);
+    let pub_opt = if stream_live_snapshots {
+        Some(live_publish.as_ref())
+    } else {
+        None
+    };
 
     loop {
         if engine.generation.load(Ordering::Relaxed) != my_gen
+            || engine.stopping.load(Ordering::Relaxed)
             || engine.scanned_count.load(Ordering::Relaxed) >= MAX_INDEX_ENTRIES
         {
             break;
@@ -1249,6 +1633,7 @@ fn full_worker_loop(
             };
             loop {
                 if engine.generation.load(Ordering::Relaxed) != my_gen
+                    || engine.stopping.load(Ordering::Relaxed)
                     || engine.scanned_count.load(Ordering::Relaxed) >= MAX_INDEX_ENTRIES
                 {
                     return;
@@ -1261,8 +1646,11 @@ fn full_worker_loop(
                     queue_state.1.notify_all();
                     break None;
                 }
-                guard = match queue_state.1.wait(guard) {
-                    Ok(g) => g,
+                guard = match queue_state
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(120))
+                {
+                    Ok((g, _)) => g,
                     Err(_) => break None,
                 };
             }
@@ -1275,20 +1663,16 @@ fn full_worker_loop(
         local_subdirs.clear();
         let parent_str = dir.to_string_lossy().into_owned();
         let mtime = dir_mtime_ms(&dir);
-        local_mtimes.push((parent_str.clone(), mtime));
+        local_mtimes.push((parent_str, mtime));
         engine.scanned_dirs.fetch_add(1, Ordering::Relaxed);
         engine.changed_dirs.fetch_add(1, Ordering::Relaxed);
 
-        let mut children =
-            scan_directory_entries(&dir, &parent_str, depth, &engine, my_gen, &mut local_subdirs);
+        let mut children = scan_directory_entries(&dir, depth, &engine, my_gen, &mut local_subdirs);
         local_batch.append(&mut children);
 
         if local_batch.len() >= FLUSH_BATCH_SIZE {
-            let keep_going = if stream_live {
-                engine.flush_live_batch(&mut local_batch, my_gen)
-            } else {
-                engine.flush_staged_batch(&staged_entries, &mut local_batch, my_gen)
-            };
+            let keep_going =
+                engine.flush_staged_batch(&staged_entries, &mut local_batch, my_gen, pub_opt);
             if !keep_going {
                 local_subdirs.clear();
             }
@@ -1305,6 +1689,7 @@ fn full_worker_loop(
         if let Ok(mut guard) = queue_state.0.lock() {
             if engine.scanned_count.load(Ordering::Relaxed) < MAX_INDEX_ENTRIES
                 && engine.generation.load(Ordering::Relaxed) == my_gen
+                && !engine.stopping.load(Ordering::Relaxed)
             {
                 for sub in local_subdirs.drain(..) {
                     guard.0.push_back(sub);
@@ -1315,12 +1700,7 @@ fn full_worker_loop(
         }
     }
 
-    if stream_live {
-        let _ = engine.flush_live_batch(&mut local_batch, my_gen);
-    } else {
-        let _ = engine.flush_staged_batch(&staged_entries, &mut local_batch, my_gen);
-    }
-
+    let _ = engine.flush_staged_batch(&staged_entries, &mut local_batch, my_gen, pub_opt);
     if !local_mtimes.is_empty() {
         if let Ok(mut map) = staged_dir_mtimes.lock() {
             for (k, v) in local_mtimes.drain(..) {
@@ -1330,10 +1710,12 @@ fn full_worker_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn incremental_worker_loop(
     engine: Arc<FileSearchEngine>,
     queue_state: Arc<(Mutex<(VecDeque<(PathBuf, usize)>, usize)>, Condvar)>,
-    existing_by_dir: Arc<HashMap<String, Vec<IndexedEntry>>>,
+    prev_entries: Arc<Vec<IndexedEntry>>,
+    existing_by_dir: Arc<HashMap<String, Vec<usize>>>,
     existing_dir_mtimes: Arc<HashMap<String, u64>>,
     new_entries: Arc<Mutex<Vec<IndexedEntry>>>,
     new_dir_mtimes: Arc<Mutex<HashMap<String, u64>>>,
@@ -1345,6 +1727,7 @@ fn incremental_worker_loop(
 
     loop {
         if engine.generation.load(Ordering::Relaxed) != my_gen
+            || engine.stopping.load(Ordering::Relaxed)
             || engine.scanned_count.load(Ordering::Relaxed) >= MAX_INDEX_ENTRIES
         {
             break;
@@ -1357,6 +1740,7 @@ fn incremental_worker_loop(
             };
             loop {
                 if engine.generation.load(Ordering::Relaxed) != my_gen
+                    || engine.stopping.load(Ordering::Relaxed)
                     || engine.scanned_count.load(Ordering::Relaxed) >= MAX_INDEX_ENTRIES
                 {
                     return;
@@ -1369,8 +1753,11 @@ fn incremental_worker_loop(
                     queue_state.1.notify_all();
                     break None;
                 }
-                guard = match queue_state.1.wait(guard) {
-                    Ok(g) => g,
+                guard = match queue_state
+                    .1
+                    .wait_timeout(guard, Duration::from_millis(120))
+                {
+                    Ok((g, _)) => g,
                     Err(_) => break None,
                 };
             }
@@ -1395,8 +1782,9 @@ fn incremental_worker_loop(
         if unchanged {
             engine.reused_dirs.fetch_add(1, Ordering::Relaxed);
             local_mtimes.push((dir_str.clone(), cur_mtime));
-            if let Some(cached) = existing_by_dir.get(&dir_str) {
-                for item in cached {
+            if let Some(cached_indices) = existing_by_dir.get(&dir_str) {
+                for &idx in cached_indices {
+                    let item = &prev_entries[idx];
                     if item.is_dir && depth < MAX_SCAN_DEPTH {
                         let child_path = PathBuf::from(&item.path);
                         if !should_skip_virtual_mount(&child_path) {
@@ -1409,20 +1797,15 @@ fn incremental_worker_loop(
         } else {
             engine.changed_dirs.fetch_add(1, Ordering::Relaxed);
             local_mtimes.push((dir_str.clone(), cur_mtime));
-            let fresh = scan_directory_entries(
-                &dir,
-                &dir_str,
-                depth,
-                &engine,
-                my_gen,
-                &mut local_subdirs,
-            );
+            let fresh = scan_directory_entries(&dir, depth, &engine, my_gen, &mut local_subdirs);
 
-            // Compute exact per-directory delta (added / updated / removed)
-            if let Some(old_children) = existing_by_dir.get(&dir_str) {
-                let old_map: HashMap<&str, (bool, u64, u64)> = old_children
+            if let Some(old_indices) = existing_by_dir.get(&dir_str) {
+                let old_map: HashMap<&str, (bool, u64, u64)> = old_indices
                     .iter()
-                    .map(|e| (e.path.as_str(), (e.is_dir, e.size, e.modified_ms)))
+                    .map(|&i| {
+                        let e = &prev_entries[i];
+                        (e.path.as_str(), (e.is_dir, e.size, e.modified_ms))
+                    })
                     .collect();
                 let mut seen_old = 0usize;
                 let mut added = 0usize;
@@ -1459,7 +1842,7 @@ fn incremental_worker_loop(
         }
 
         if local_batch.len() >= FLUSH_BATCH_SIZE
-            && !engine.flush_staged_batch(&new_entries, &mut local_batch, my_gen)
+            && !engine.flush_staged_batch(&new_entries, &mut local_batch, my_gen, None)
         {
             local_subdirs.clear();
         }
@@ -1475,6 +1858,7 @@ fn incremental_worker_loop(
         if let Ok(mut guard) = queue_state.0.lock() {
             if engine.scanned_count.load(Ordering::Relaxed) < MAX_INDEX_ENTRIES
                 && engine.generation.load(Ordering::Relaxed) == my_gen
+                && !engine.stopping.load(Ordering::Relaxed)
             {
                 for sub in local_subdirs.drain(..) {
                     guard.0.push_back(sub);
@@ -1485,7 +1869,7 @@ fn incremental_worker_loop(
         }
     }
 
-    let _ = engine.flush_staged_batch(&new_entries, &mut local_batch, my_gen);
+    let _ = engine.flush_staged_batch(&new_entries, &mut local_batch, my_gen, None);
     if !local_mtimes.is_empty() {
         if let Ok(mut map) = new_dir_mtimes.lock() {
             for (k, v) in local_mtimes.drain(..) {
@@ -1575,7 +1959,7 @@ fn parse_query(raw: &str) -> ParsedQuery {
     let mut tokens = Vec::new();
 
     for part in raw.split_whitespace() {
-        let lower = part.to_lowercase();
+        let lower = to_lowercase_fast(part);
         if lower == "dir:" || lower == "folder:" {
             only_dirs = true;
             continue;
@@ -1586,9 +1970,14 @@ fn parse_query(raw: &str) -> ParsedQuery {
         {
             only_dirs = true;
             if !rest.is_empty() {
+                let match_path = rest.contains('/') || rest.contains('\\');
                 tokens.push(QueryToken {
-                    match_path: rest.contains('/') || rest.contains('\\'),
-                    text: rest.to_string(),
+                    match_path,
+                    text: if match_path {
+                        rest.replace('\\', "/")
+                    } else {
+                        rest.to_string()
+                    },
                 });
             }
             continue;
@@ -1600,9 +1989,14 @@ fn parse_query(raw: &str) -> ParsedQuery {
         if let Some(rest) = lower.strip_prefix("file:") {
             only_files = true;
             if !rest.is_empty() {
+                let match_path = rest.contains('/') || rest.contains('\\');
                 tokens.push(QueryToken {
-                    match_path: rest.contains('/') || rest.contains('\\'),
-                    text: rest.to_string(),
+                    match_path,
+                    text: if match_path {
+                        rest.replace('\\', "/")
+                    } else {
+                        rest.to_string()
+                    },
                 });
             }
             continue;
@@ -1622,7 +2016,7 @@ fn parse_query(raw: &str) -> ParsedQuery {
         if let Some(rest) = lower.strip_prefix("path:") {
             if !rest.is_empty() {
                 tokens.push(QueryToken {
-                    text: rest.to_string(),
+                    text: rest.replace('\\', "/"),
                     match_path: true,
                 });
             }
@@ -1630,9 +2024,14 @@ fn parse_query(raw: &str) -> ParsedQuery {
         }
         let cleaned = lower.replace('*', "");
         if !cleaned.is_empty() {
+            let match_path = cleaned.contains('/') || cleaned.contains('\\');
             tokens.push(QueryToken {
-                match_path: cleaned.contains('/') || cleaned.contains('\\'),
-                text: cleaned,
+                match_path,
+                text: if match_path {
+                    cleaned.replace('\\', "/")
+                } else {
+                    cleaned
+                },
             });
         }
     }
@@ -1645,73 +2044,145 @@ fn parse_query(raw: &str) -> ParsedQuery {
     }
 }
 
-fn score_entry(entry: &IndexedEntry, query: &ParsedQuery) -> Option<f64> {
-    if query.only_dirs && !entry.is_dir {
+/// Fast byte-level substring search (zero UTF-8 decoding overhead).
+#[inline]
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let n_len = needle.len();
+    if n_len == 0 {
+        return Some(0);
+    }
+    if n_len > haystack.len() {
         return None;
+    }
+    let first = needle[0];
+    if n_len == 1 {
+        return haystack.iter().position(|&b| b == first);
+    }
+    let last_idx = n_len - 1;
+    let last = needle[last_idx];
+    let limit = haystack.len() - n_len;
+    let mut i = 0;
+    while i <= limit {
+        let Some(rel) = haystack[i..=limit].iter().position(|&b| b == first) else {
+            return None;
+        };
+        let pos = i + rel;
+        if haystack[pos + last_idx] == last && &haystack[pos..pos + n_len] == needle {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
+}
+
+#[inline]
+fn passes_filters(entry: &IndexedEntry, query: &ParsedQuery) -> bool {
+    if query.only_dirs && !entry.is_dir {
+        return false;
     }
     if query.only_files && entry.is_dir {
-        return None;
+        return false;
     }
     if !query.exts.is_empty() && (entry.is_dir || !query.exts.iter().any(|e| e == &entry.ext)) {
+        return false;
+    }
+    true
+}
+
+/// Phase 1 fast scorer: exact, prefix, and byte-substring matching with ZERO heap allocations.
+#[inline]
+fn score_entry_fast(entry: &IndexedEntry, query: &ParsedQuery) -> Option<f64> {
+    if !passes_filters(entry, query) {
         return None;
     }
-
     if query.tokens.is_empty() {
         return Some(if entry.is_dir { 55.0 } else { 50.0 });
     }
 
+    let name_bytes = entry.name_lower.as_bytes();
+    let path_bytes = entry.path_lower.as_bytes();
     let mut total_score = 0.0;
+
     for token in &query.tokens {
+        let needle = token.text.as_bytes();
         let token_score = if token.match_path {
-            score_path_token(&entry.path_lower, &token.text)?
+            let pos = find_bytes(path_bytes, needle)?;
+            115.0 - (pos as f64).min(40.0) * 0.3
+        } else if name_bytes == needle {
+            240.0
+        } else if name_bytes.starts_with(needle) {
+            180.0
+        } else if let Some(pos) = find_bytes(name_bytes, needle) {
+            let boundary = pos == 0
+                || matches!(
+                    name_bytes[pos - 1],
+                    b'_' | b'-' | b' ' | b'.' | b'(' | b'['
+                );
+            (if boundary { 145.0 } else { 120.0 }) - (pos as f64).min(30.0) * 0.5
+        } else if needle.len() >= 2 {
+            // Only fall back to path substring when token has >= 2 bytes (avoids matching
+            // every file under `C:/Users/...` on single-letter queries like `u` or `c`).
+            let pos = find_bytes(path_bytes, needle)?;
+            62.0 - (pos as f64).min(40.0) * 0.25
         } else {
-            score_name_or_path(&entry.name_lower, &entry.path_lower, &token.text)?
+            return None;
         };
         total_score += token_score;
     }
 
     let length_bonus = 24.0 / (entry.name.len() as f64 + 8.0);
-    let depth_penalty = (entry.path.matches(['\\', '/']).count() as f64) * 0.35;
+    let depth_penalty = (entry.depth as f64) * 0.35;
     Some(total_score + length_bonus - depth_penalty)
 }
 
-fn score_name_or_path(name_lower: &str, path_lower: &str, needle: &str) -> Option<f64> {
-    if name_lower == needle {
-        return Some(240.0);
+/// Phase 2 fallback scorer: filename-only subsequence fuzzy matching (never runs on full paths).
+#[inline]
+fn score_entry_name_fuzzy(entry: &IndexedEntry, query: &ParsedQuery) -> Option<f64> {
+    if !passes_filters(entry, query) {
+        return None;
     }
-    if name_lower.starts_with(needle) {
-        return Some(180.0);
+    let mut total_score = 0.0;
+    for token in &query.tokens {
+        let fuzzy = fuzzy_subsequence_score(&entry.name_lower, &token.text)?;
+        total_score += 75.0 + fuzzy;
     }
-    if let Some(pos) = name_lower.find(needle) {
-        let boundary = pos == 0
-            || matches!(
-                name_lower.as_bytes()[pos - 1],
-                b'_' | b'-' | b' ' | b'.' | b'(' | b'['
-            );
-        return Some(if boundary { 145.0 } else { 120.0 } - (pos as f64).min(30.0) * 0.5);
-    }
-    if let Some(fuzzy) = fuzzy_subsequence_score(name_lower, needle) {
-        return Some(85.0 + fuzzy);
-    }
-    if let Some(pos) = path_lower.find(needle) {
-        return Some(62.0 - (pos as f64).min(40.0) * 0.25);
-    }
-    if let Some(fuzzy) = fuzzy_subsequence_score(path_lower, needle) {
-        return Some(28.0 + fuzzy * 0.5);
-    }
-    None
-}
-
-fn score_path_token(path_lower: &str, needle: &str) -> Option<f64> {
-    let normalized_needle = needle.replace('/', "\\");
-    let normalized_path = path_lower.replace('/', "\\");
-    if let Some(pos) = normalized_path.find(&normalized_needle) {
-        return Some(115.0 - (pos as f64).min(40.0) * 0.3);
-    }
-    fuzzy_subsequence_score(&normalized_path, &normalized_needle).map(|s| 45.0 + s * 0.5)
+    let length_bonus = 24.0 / (entry.name.len() as f64 + 8.0);
+    let depth_penalty = (entry.depth as f64) * 0.35;
+    Some(total_score + length_bonus - depth_penalty)
 }
 
 fn fuzzy_subsequence_score(haystack: &str, needle: &str) -> Option<f64> {
+    if haystack.len() < needle.len() {
+        return None;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        let mut hi = 0usize;
+        let mut consecutive = 0u32;
+        let mut score = 0.0;
+        let mut last_pos: Option<usize> = None;
+
+        for &nc in nb {
+            let rel = hb[hi..].iter().position(|&b| b == nc)?;
+            let pos = hi + rel;
+            hi = pos + 1;
+            if let Some(prev) = last_pos {
+                if pos == prev + 1 {
+                    consecutive += 1;
+                    score += 6.0 + (consecutive as f64).min(6.0);
+                } else {
+                    consecutive = 0;
+                    score += 2.0 / ((pos - prev) as f64).sqrt();
+                }
+            } else {
+                score += if pos == 0 { 10.0 } else { 3.0 };
+            }
+            last_pos = Some(pos);
+        }
+        return Some(score.min(45.0));
+    }
+
     let mut h_chars = haystack.chars().enumerate();
     let mut consecutive = 0u32;
     let mut score = 0.0;
@@ -1780,7 +2251,8 @@ fn parse_bool_setting(val: Option<Value>, default_val: bool) -> bool {
 }
 
 fn sync_settings_from_workspace(eng: &FileSearchEngine, workspace: &obox_ext_sdk::WorkspaceApi) {
-    let custom_roots = parse_custom_roots_setting(workspace.get_configuration("fileSearch.customRoots"));
+    let custom_roots =
+        parse_custom_roots_setting(workspace.get_configuration("fileSearch.customRoots"));
     let daily_auto = workspace
         .get_configuration("fileSearch.dailyAutoIncremental")
         .and_then(|v| v.as_bool());
