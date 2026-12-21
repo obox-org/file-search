@@ -19,7 +19,7 @@
         "icon": "Search",
         "category": "utilities",
         "defaultLaunchMode": "window",
-        "defaultSize": { "width": 980, "height": 640 },
+        "defaultSize": { "width": 1020, "height": 660 },
         "entry": "index.html"
       }
     ],
@@ -31,10 +31,16 @@
         "icon": "Search"
       },
       {
+        "command": "fileSearch.incrementalIndex",
+        "title": "%cmd.incrementalIndex%",
+        "category": "%ext.name%",
+        "icon": "RefreshCw"
+      },
+      {
         "command": "fileSearch.rebuildIndex",
         "title": "%cmd.rebuildIndex%",
         "category": "%ext.name%",
-        "icon": "RefreshCw"
+        "icon": "RotateCcw"
       }
     ],
     "searchProviders": [
@@ -46,11 +52,20 @@
         "openCommand": "fileSearch.openPath",
         "revealCommand": "fileSearch.revealPath",
         "statusCommand": "fileSearch.getStatus",
+        "incrementalCommand": "fileSearch.incrementalIndex",
         "rebuildCommand": "fileSearch.rebuildIndex",
         "priority": 100
       }
     ],
     "settings": [
+      {
+        "key": "fileSearch.dailyAutoIncremental",
+        "section": "extensions",
+        "title": "%setting.dailyAuto.title%",
+        "description": "%setting.dailyAuto.desc%",
+        "type": "boolean",
+        "defaultValue": true
+      },
       {
         "key": "fileSearch.customRoots",
         "section": "extensions",

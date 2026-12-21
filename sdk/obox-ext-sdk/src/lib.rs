@@ -335,6 +335,13 @@ pub struct WorkspaceApi {
 
 impl WorkspaceApi {
     pub fn get_configuration(&self, key: &str) -> Option<Value> {
+        if let Ok(resp) = host_rpc("workspace.getConfiguration", json!({ "key": key })) {
+            if let Some(val) = resp.get("value") {
+                if !val.is_null() {
+                    return Some(val.clone());
+                }
+            }
+        }
         self.settings.get(key).cloned()
     }
 
@@ -400,6 +407,8 @@ pub struct SearchProviderRegistration {
     pub reveal_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status_command: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub incremental_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rebuild_command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

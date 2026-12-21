@@ -91,7 +91,7 @@
     .btn {
       display: inline-flex;
       align-items: center;
-      gap: 6px;
+      gap: 5px;
       height: 32px;
       padding: 0 11px;
       border-radius: 6px;
@@ -102,14 +102,19 @@
       font-weight: 500;
       cursor: pointer;
       white-space: nowrap;
+      transition: background 0.12s ease, border-color 0.12s ease;
     }
 
     .btn:hover { background: var(--wb-surface-hover); }
     .btn:disabled { opacity: 0.55; cursor: not-allowed; }
-    .btn.active {
+    .btn.primary {
       border-color: var(--wb-accent);
       background: var(--wb-accent-soft);
       color: var(--wb-accent);
+    }
+    .btn.primary:hover:not(:disabled) {
+      background: var(--wb-accent);
+      color: var(--wb-accent-fg);
     }
 
     .meta-row {
@@ -149,10 +154,51 @@
       display: flex;
       align-items: center;
       gap: 10px;
+      flex-wrap: wrap;
       font-size: 11px;
       color: var(--wb-text-muted);
       font-family: 'JetBrains Mono', ui-monospace, monospace;
     }
+
+    .bg-banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--wb-border);
+      background: var(--wb-bg);
+      font-size: 11px;
+      color: var(--wb-text-secondary);
+      font-family: 'JetBrains Mono', ui-monospace, monospace;
+      flex-wrap: wrap;
+    }
+
+    .bg-banner.active {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.08);
+      color: var(--wb-text);
+    }
+
+    .bg-banner-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .bg-banner-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--wb-text-muted);
+      flex-wrap: wrap;
+    }
+
+    .delta-add { color: #22c55e; }
+    .delta-upd { color: #38bdf8; }
+    .delta-del { color: #f87171; }
 
     .dot {
       width: 7px;
@@ -160,6 +206,7 @@
       border-radius: 50%;
       display: inline-block;
       margin-right: 5px;
+      flex-shrink: 0;
     }
     .dot.ready { background: #22c55e; }
     .dot.indexing { background: #f59e0b; animation: pulse 1s infinite; }
@@ -305,10 +352,14 @@
     <div class="toolbar">
       <div class="search-row">
         <div class="search-input-wrap">
-          <span style="color: var(--wb-text-muted); font-size: 14px;">&#x1F50D;</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="color: var(--wb-text-muted); flex-shrink: 0;">
+            <circle cx="11" cy="11" r="8"></circle>
+            <path d="m21 21-4.3-4.3"></path>
+          </svg>
           <input id="queryInput" class="search-input" type="text" autocomplete="off" autofocus />
         </div>
-        <button id="rebuildBtn" class="btn" type="button">Rebuild Index</button>
+        <button id="incrementalBtn" class="btn primary" type="button">Incremental</button>
+        <button id="fullRebuildBtn" class="btn" type="button">Full Rebuild</button>
       </div>
       <div class="meta-row">
         <div class="filters">
@@ -317,8 +368,16 @@
           <button class="chip" data-filter="dir" type="button" id="filterDirs">Folders</button>
         </div>
         <div class="status-info">
-          <span id="indexState"><span class="dot indexing"></span>Indexing...</span>
           <span id="rootsSummary"></span>
+        </div>
+      </div>
+      <div id="bgBanner" class="bg-banner">
+        <div class="bg-banner-left">
+          <span id="indexState"><span class="dot indexing"></span>Initializing...</span>
+          <span id="indexDetail"></span>
+        </div>
+        <div class="bg-banner-right">
+          <span id="scheduleInfo"></span>
         </div>
       </div>
     </div>
@@ -343,8 +402,11 @@
       const I18N = {
         'zh-CN': {
           placeholder: '输入文件名、目录名或路径进行全盘模糊搜索（支持多词、*.ext、dir:、file:）...',
-          rebuild: '重建索引',
-          rebuilding: '索引构建中...',
+          incrementalBtn: '增量构建',
+          fullRebuildBtn: '全量重建',
+          buildingIncremental: '后台增量构建中...',
+          buildingFull: '后台全量构建中...',
+          buildingFirstFull: '首次全量构建中...',
           all: '全部',
           files: '仅文件',
           dirs: '仅目录',
@@ -356,15 +418,24 @@
           reveal: '定位',
           folder: '目录',
           indexed: '已索引 {n} 项',
-          indexing: '全盘索引中 {n} 项...',
+          indexingInc: '后台增量构建中 · 已扫描 {scanned} 项（复用 {reused} 个未变更目录）',
+          indexingFull: '后台全量构建中 · 已扫描 {scanned} 项（{dirs} 个目录）',
+          indexingFirstFull: '首次全量构建索引中 · 已扫描 {scanned} 项（{dirs} 个目录）',
+          lastBuildIncremental: '上次增量 {time} · {dur}',
+          lastBuildFull: '上次全量 {time} · {dur}',
+          scheduleDaily: '每日自动增量 · 下次 {time}',
+          scheduleManual: '每日自动增量已关闭',
           emptyPrompt: '输入任意文件或目录关键词即可在全盘范围内毫秒级模糊检索',
           noMatch: '未找到匹配的文件或目录',
-          hint: 'Enter 打开 · Ctrl+Enter 打开所在目录 · 双击打开',
+          hint: 'Enter 打开 · Ctrl+Enter 打开所在目录 · 双击打开 · 后台构建时仍可即时搜索',
         },
         'en-US': {
           placeholder: 'Fuzzy search all files & folders (multi-token, *.ext, dir:, file:)...',
-          rebuild: 'Rebuild Index',
-          rebuilding: 'Indexing...',
+          incrementalBtn: 'Incremental',
+          fullRebuildBtn: 'Full Rebuild',
+          buildingIncremental: 'Incremental...',
+          buildingFull: 'Rebuilding...',
+          buildingFirstFull: 'Initial Build...',
           all: 'All',
           files: 'Files',
           dirs: 'Folders',
@@ -376,15 +447,24 @@
           reveal: 'Reveal',
           folder: 'Folder',
           indexed: '{n} indexed',
-          indexing: 'Indexing {n}...',
+          indexingInc: 'Background incremental · scanned {scanned} (reused {reused} unchanged dirs)',
+          indexingFull: 'Background full rebuild · scanned {scanned} ({dirs} dirs)',
+          indexingFirstFull: 'Initial full index build · scanned {scanned} ({dirs} dirs)',
+          lastBuildIncremental: 'Last incremental {time} · {dur}',
+          lastBuildFull: 'Last full {time} · {dur}',
+          scheduleDaily: 'Daily incremental · Next {time}',
+          scheduleManual: 'Daily auto-incremental off',
           emptyPrompt: 'Type any file or folder keyword for instant full-disk fuzzy search',
           noMatch: 'No matching files or folders',
-          hint: 'Enter Open · Ctrl+Enter Reveal in Folder · Double-click Open',
+          hint: 'Enter Open · Ctrl+Enter Reveal · Double-click Open · Search stays live during background indexing',
         },
         'ja-JP': {
           placeholder: 'ファイル名・フォルダ名で全ドライブあいまい検索（複数語・*.ext・dir:）...',
-          rebuild: 'インデックス再構築',
-          rebuilding: '構築中...',
+          incrementalBtn: '差分更新',
+          fullRebuildBtn: 'フル再構築',
+          buildingIncremental: '差分更新中...',
+          buildingFull: 'フル再構築中...',
+          buildingFirstFull: '初回構築中...',
           all: 'すべて',
           files: 'ファイル',
           dirs: 'フォルダ',
@@ -396,7 +476,13 @@
           reveal: '場所',
           folder: 'フォルダ',
           indexed: '{n} 件インデックス済',
-          indexing: 'インデックス中 {n}...',
+          indexingInc: 'バックグラウンド差分更新中 · {scanned} 件確認（未変更 {reused} フォルダ再利用）',
+          indexingFull: 'バックグラウンドフル再構築中 · {scanned} 件（{dirs} フォルダ）',
+          indexingFirstFull: '初回フルインデックス構築中 · {scanned} 件（{dirs} フォルダ）',
+          lastBuildIncremental: '前回差分 {time} · {dur}',
+          lastBuildFull: '前回フル {time} · {dur}',
+          scheduleDaily: '毎日自動差分更新 · 次回 {time}',
+          scheduleManual: '毎日の自動差分更新オフ',
           emptyPrompt: 'ファイル名またはフォルダ名を入力して全ドライブを高速検索',
           noMatch: '一致するファイルまたはフォルダがありません',
           hint: 'Enter 開く · Ctrl+Enter フォルダを開く · ダブルクリックで開く',
@@ -410,12 +496,37 @@
       let searchSeq = 0;
       let debounceTimer = null;
       let statusTimer = null;
-      let lastStatus = { ready: false, indexing: false, indexedCount: 0, roots: [], lastDurationMs: 0 };
+      let lastStatus = {
+        ready: false,
+        indexing: false,
+        buildMode: 'idle',
+        lastBuildMode: 'none',
+        hasFullIndex: false,
+        indexedCount: 0,
+        scannedCount: 0,
+        scannedDirs: 0,
+        reusedDirs: 0,
+        changedDirs: 0,
+        addedCount: 0,
+        updatedCount: 0,
+        removedCount: 0,
+        roots: [],
+        lastDurationMs: 0,
+        lastBuildAt: 0,
+        lastFullBuildAt: 0,
+        nextScheduledBuildAt: 0,
+        dailyAutoEnabled: true,
+        dailyIntervalHours: 24,
+      };
 
       const queryInput = document.getElementById('queryInput');
-      const rebuildBtn = document.getElementById('rebuildBtn');
+      const incrementalBtn = document.getElementById('incrementalBtn');
+      const fullRebuildBtn = document.getElementById('fullRebuildBtn');
       const resultsEl = document.getElementById('results');
+      const bgBannerEl = document.getElementById('bgBanner');
       const indexStateEl = document.getElementById('indexState');
+      const indexDetailEl = document.getElementById('indexDetail');
+      const scheduleInfoEl = document.getElementById('scheduleInfo');
       const rootsSummaryEl = document.getElementById('rootsSummary');
       const footerHintEl = document.getElementById('footerHint');
       const footerStatsEl = document.getElementById('footerStats');
@@ -455,6 +566,22 @@
         return (mb / 1024).toFixed(2) + ' GB';
       }
 
+      function formatDuration(ms) {
+        if (!ms || ms <= 0) return '—';
+        if (ms >= 1000) return (ms / 1000).toFixed(2) + 's';
+        return Math.round(ms) + 'ms';
+      }
+
+      function formatShortTime(ts) {
+        if (!ts || ts <= 0) return '—';
+        const d = new Date(ts);
+        const mm = String(d.getMonth() + 1).padStart(2, '0');
+        const dd = String(d.getDate()).padStart(2, '0');
+        const hh = String(d.getHours()).padStart(2, '0');
+        const mi = String(d.getMinutes()).padStart(2, '0');
+        return mm + '-' + dd + ' ' + hh + ':' + mi;
+      }
+
       function escapeHtml(str) {
         return String(str || '')
           .replace(/&/g, '&amp;')
@@ -463,17 +590,79 @@
           .replace(/"/g, '&quot;');
       }
 
+      function renderDeltaHtml() {
+        const add = Number(lastStatus.addedCount || 0);
+        const upd = Number(lastStatus.updatedCount || 0);
+        const del = Number(lastStatus.removedCount || 0);
+        if (add === 0 && upd === 0 && del === 0) return '';
+        return (
+          '<span class="delta-add">+' + add.toLocaleString() + '</span> ' +
+          '<span class="delta-upd">~' + upd.toLocaleString() + '</span> ' +
+          '<span class="delta-del">-' + del.toLocaleString() + '</span>'
+        );
+      }
+
       function renderStatus() {
         const countStr = Number(lastStatus.indexedCount || 0).toLocaleString();
+        const scannedStr = Number(lastStatus.scannedCount || lastStatus.indexedCount || 0).toLocaleString();
+        const dirsStr = Number(lastStatus.scannedDirs || 0).toLocaleString();
+        const reusedStr = Number(lastStatus.reusedDirs || 0).toLocaleString();
+
         if (lastStatus.indexing) {
-          indexStateEl.innerHTML = '<span class="dot indexing"></span>' + escapeHtml(tr('indexing', { n: countStr }));
-          rebuildBtn.textContent = tr('rebuilding');
-          rebuildBtn.disabled = true;
+          bgBannerEl.classList.add('active');
+          const mode = lastStatus.buildMode;
+          const isInitialFull = mode === 'full' && !lastStatus.hasFullIndex;
+          let msg;
+          if (mode === 'incremental') {
+            msg = tr('indexingInc', { scanned: scannedStr, reused: reusedStr });
+            incrementalBtn.textContent = tr('buildingIncremental');
+            fullRebuildBtn.textContent = tr('fullRebuildBtn');
+          } else if (isInitialFull) {
+            msg = tr('indexingFirstFull', { scanned: scannedStr, dirs: dirsStr });
+            incrementalBtn.textContent = tr('incrementalBtn');
+            fullRebuildBtn.textContent = tr('buildingFirstFull');
+          } else {
+            msg = tr('indexingFull', { scanned: scannedStr, dirs: dirsStr });
+            incrementalBtn.textContent = tr('incrementalBtn');
+            fullRebuildBtn.textContent = tr('buildingFull');
+          }
+          indexStateEl.innerHTML = '<span class="dot indexing"></span>' + escapeHtml(msg);
+          indexDetailEl.innerHTML = mode === 'incremental' ? renderDeltaHtml() : '';
+          incrementalBtn.disabled = true;
+          fullRebuildBtn.disabled = true;
         } else {
+          bgBannerEl.classList.remove('active');
           indexStateEl.innerHTML = '<span class="dot ready"></span>' + escapeHtml(tr('indexed', { n: countStr }));
-          rebuildBtn.textContent = tr('rebuild');
-          rebuildBtn.disabled = false;
+          incrementalBtn.textContent = tr('incrementalBtn');
+          fullRebuildBtn.textContent = tr('fullRebuildBtn');
+          incrementalBtn.disabled = false;
+          fullRebuildBtn.disabled = false;
+
+          const detailParts = [];
+          if (lastStatus.lastBuildAt > 0) {
+            const key = lastStatus.lastBuildMode === 'incremental' ? 'lastBuildIncremental' : 'lastBuildFull';
+            detailParts.push(
+              escapeHtml(tr(key, {
+                time: formatShortTime(lastStatus.lastBuildAt),
+                dur: formatDuration(lastStatus.lastDurationMs),
+              }))
+            );
+          }
+          const deltaHtml = lastStatus.lastBuildMode === 'incremental' ? renderDeltaHtml() : '';
+          if (deltaHtml) detailParts.push(deltaHtml);
+          indexDetailEl.innerHTML = detailParts.join(' · ');
         }
+
+        if (lastStatus.dailyAutoEnabled && lastStatus.nextScheduledBuildAt > 0) {
+          scheduleInfoEl.textContent = tr('scheduleDaily', {
+            time: formatShortTime(lastStatus.nextScheduledBuildAt),
+          });
+        } else if (lastStatus.dailyAutoEnabled === false) {
+          scheduleInfoEl.textContent = tr('scheduleManual');
+        } else {
+          scheduleInfoEl.textContent = '';
+        }
+
         const roots = Array.isArray(lastStatus.roots) ? lastStatus.roots : [];
         rootsSummaryEl.textContent = roots.length > 0 ? roots.join(' · ') : '';
       }
@@ -500,13 +689,16 @@
           return;
         }
 
+        const folderSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: #eab308; flex-shrink: 0;"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+        const fileSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--wb-text-muted); flex-shrink: 0;"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
+
         resultsEl.innerHTML = entries.map((item, idx) => {
-          const icon = item.isDir ? '&#x1F4C1;' : '&#x1F4C4;';
+          const icon = item.isDir ? folderSvg : fileSvg;
           const sizeText = item.isDir ? tr('folder') : formatSize(item.size);
           return (
             '<div class="row' + (idx === selectedIndex ? ' selected' : '') + '" data-idx="' + idx + '">' +
               '<div class="cell-name" title="' + escapeHtml(item.name) + '">' +
-                '<span>' + icon + '</span>' +
+                icon +
                 '<span class="text">' + escapeHtml(item.name) + '</span>' +
               '</div>' +
               '<div class="cell-path" title="' + escapeHtml(item.path) + '">' + escapeHtml(item.parentDir || item.path) + '</div>' +
@@ -555,6 +747,7 @@
           selectedIndex = 0;
           lastStatus.indexedCount = Number(res.indexedCount || lastStatus.indexedCount || 0);
           lastStatus.indexing = Boolean(res.indexing);
+          if (res.buildMode) lastStatus.buildMode = res.buildMode;
           renderStatus();
           renderResults();
           const total = Number(res.totalMatches || entries.length);
@@ -571,13 +764,30 @@
         try {
           const status = await window.obox.commands.executeCommand('fileSearch.getStatus');
           if (status && typeof status === 'object') {
-            lastStatus = status;
+            lastStatus = Object.assign({}, lastStatus, status);
             renderStatus();
           }
         } catch {
           // Ignore while extension activates
         }
-        statusTimer = setTimeout(pollStatus, lastStatus.indexing ? 800 : 3500);
+        statusTimer = setTimeout(pollStatus, lastStatus.indexing ? 600 : 3500);
+      }
+
+      async function triggerIndexBuild(mode) {
+        if (!window.obox || !window.obox.commands) return;
+        incrementalBtn.disabled = true;
+        fullRebuildBtn.disabled = true;
+        try {
+          const cmd = mode === 'incremental' ? 'fileSearch.incrementalIndex' : 'fileSearch.rebuildIndex';
+          const status = await window.obox.commands.executeCommand(cmd, { mode });
+          if (status && typeof status === 'object') {
+            lastStatus = Object.assign({}, lastStatus, status);
+            renderStatus();
+          }
+        } catch (err) {
+          console.error(err);
+        }
+        pollStatus();
       }
 
       queryInput.addEventListener('input', () => {
@@ -634,19 +844,12 @@
         });
       });
 
-      rebuildBtn.addEventListener('click', async () => {
-        if (!window.obox || !window.obox.commands) return;
-        rebuildBtn.disabled = true;
-        try {
-          const status = await window.obox.commands.executeCommand('fileSearch.rebuildIndex');
-          if (status && typeof status === 'object') {
-            lastStatus = status;
-            renderStatus();
-          }
-        } catch (err) {
-          console.error(err);
-        }
-        pollStatus();
+      incrementalBtn.addEventListener('click', () => {
+        void triggerIndexBuild('incremental');
+      });
+
+      fullRebuildBtn.addEventListener('click', () => {
+        void triggerIndexBuild('full');
       });
 
       window.addEventListener('message', (event) => {

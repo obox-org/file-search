@@ -1,12 +1,15 @@
 {
   "ext.name": "File Search (Everything)",
-  "ext.desc": "High-speed Rust native full-disk fuzzy file & directory search extension with a standalone micro-frontend app and obox search bar integration.",
+  "ext.desc": "High-speed Rust native full-disk fuzzy file & directory search extension. Performs a full index build once, then runs daily background incremental updates with manual incremental/full controls.",
   "app.name": "File Search",
-  "app.desc": "Everything-style instant full-disk fuzzy file & folder search",
+  "app.desc": "Everything-style instant full-disk fuzzy search with daily background incremental indexing",
   "cmd.openApp": "Open File Search Window",
-  "cmd.rebuildIndex": "Rebuild Full-Disk File Index",
+  "cmd.incrementalIndex": "Incremental Index Update",
+  "cmd.rebuildIndex": "Full Index Rebuild",
   "provider.title": "FILES",
   "provider.placeholder": "Fuzzy search all files & folders, or prefix > for commands & extensions...",
+  "setting.dailyAuto.title": "Daily Automatic Incremental Indexing",
+  "setting.dailyAuto.desc": "After the initial full index is persisted, automatically run one background incremental update every 24 hours without doing full rebuilds.",
   "setting.customRoots.title": "Custom Search Root Directories",
-  "setting.customRoots.desc": "Leave empty to index all drives and directories automatically. Separate multiple absolute paths with semicolons (;) and click Rebuild Index to apply."
+  "setting.customRoots.desc": "Leave empty to index all drives and directories automatically. Separate multiple absolute paths with semicolons (;) and run Incremental or Full Rebuild to apply."
 }

@@ -1,12 +1,15 @@
 {
   "ext.name": "全盘文件搜索 (Everything)",
-  "ext.desc": "基于 Rust 编写的高性能全盘文件与目录模糊搜索扩展，扫描所有磁盘目录，提供独立微前端窗口并注册到 obox 搜索栏。",
+  "ext.desc": "基于 Rust 编写的高性能全盘文件与目录模糊搜索扩展，仅首次全量构建索引，后续后台每日自动增量更新，支持手动增量或全量重建。",
   "app.name": "文件搜索",
-  "app.desc": "仿 Everything 全盘文件与目录即时模糊搜索工具",
+  "app.desc": "仿 Everything 全盘文件与目录即时模糊搜索工具（首次全量 + 每日后台增量索引）",
   "cmd.openApp": "打开文件搜索窗口",
-  "cmd.rebuildIndex": "重建全盘文件索引",
+  "cmd.incrementalIndex": "增量构建文件索引",
+  "cmd.rebuildIndex": "全量重建文件索引",
   "provider.title": "文件",
   "provider.placeholder": "直接输入文件/目录名全盘模糊搜索，输入 > 调用命令或扩展...",
+  "setting.dailyAuto.title": "每日自动增量构建索引 (Daily Incremental Index)",
+  "setting.dailyAuto.desc": "首次全量构建并持久化索引后，每 24 小时在后台自动执行一次增量索引更新（不再自动全量重建）。",
   "setting.customRoots.title": "自定义搜索根目录 (Custom Search Roots)",
-  "setting.customRoots.desc": "留空则自动索引所有磁盘与目录；如需仅索引特定目录，请使用分号 (;) 分隔多个绝对路径，修改后点击重建索引生效。"
+  "setting.customRoots.desc": "留空则自动索引所有磁盘与目录；如需仅索引特定目录，请使用分号 (;) 分隔多个绝对路径，修改后点击增量构建或全量重建生效。"
 }
