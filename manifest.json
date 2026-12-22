@@ -3,7 +3,7 @@
   "name": "%ext.name%",
   "author": "community",
   "publisher": "community",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "%ext.desc%",
   "icon": "Search",
   "category": "utilities",

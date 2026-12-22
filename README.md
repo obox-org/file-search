@@ -7,7 +7,7 @@ Installable Everything-style full-disk fuzzy file & directory search Rust native
 - **Extension ID**: `file-search.community`
 - **Author**: `community`
 - **Runtime**: `rust` (`index.dll` / `index.so` / `index.dylib` + `index.rlib`)
-- **Version**: `v1.0.0`
+- **Version**: `v1.0.2`
 
 ## 安装 / Install
 
@@ -15,12 +15,12 @@ Installable Everything-style full-disk fuzzy file & directory search Rust native
 
 | Platform | Architecture | Package |
 | --- | --- | --- |
-| Windows | x86_64 (x64) | `file-search.community-1.0.0-win32-x64.oix` |
-| Windows | ARM64 | `file-search.community-1.0.0-win32-arm64.oix` |
-| macOS | Apple Silicon (arm64) | `file-search.community-1.0.0-darwin-arm64.oix` |
-| macOS | Intel (x64) | `file-search.community-1.0.0-darwin-x64.oix` |
-| Linux | x86_64 (x64) | `file-search.community-1.0.0-linux-x64.oix` |
-| Linux | ARM64 | `file-search.community-1.0.0-linux-arm64.oix` |
+| Windows | x86_64 (x64) | `file-search.community-1.0.2-win32-x64.oix` |
+| Windows | ARM64 | `file-search.community-1.0.2-win32-arm64.oix` |
+| macOS | Apple Silicon (arm64) | `file-search.community-1.0.2-darwin-arm64.oix` |
+| macOS | Intel (x64) | `file-search.community-1.0.2-darwin-x64.oix` |
+| Linux | x86_64 (x64) | `file-search.community-1.0.2-linux-x64.oix` |
+| Linux | ARM64 | `file-search.community-1.0.2-linux-arm64.oix` |
 
 ## 搜索语法 / Search Syntax
 
@@ -39,3 +39,7 @@ python3 scripts/build_oix.py
 # Or specify explicit target:
 python3 scripts/build_oix.py --target win32-x64 --rust-target x86_64-pc-windows-msvc
 ```
+
+## Index storage
+
+Version 1.0.2 stores directory blocks in file-search-v3.sqlite under global extension storage. It imports available legacy caches without loading the old inverted index. If an upgrade removed the previous extension-local cache, the extension rebuilds it on first use.

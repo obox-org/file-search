@@ -669,9 +669,8 @@
 
         const roots = Array.isArray(lastStatus.roots) ? lastStatus.roots : [];
         const treeDirs = Number(lastStatus.dirNodeCount || 0);
-        const buckets = Number(lastStatus.gramBucketCount || 0);
         const idxStats = treeDirs > 0
-          ? ' · ' + treeDirs.toLocaleString() + ' dirs / ' + buckets.toLocaleString() + ' grams'
+          ? ' · ' + treeDirs.toLocaleString() + ' dirs'
           : '';
         rootsSummaryEl.textContent = (roots.length > 0 ? roots.join(' · ') : '') + idxStats;
         if (lastStatus.indexPath) {

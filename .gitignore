@@ -4,7 +4,6 @@
 /index.so
 /index.dylib
 /index.rlib
-Cargo.lock
 __pycache__/
 *.pyc
 .DS_Store
