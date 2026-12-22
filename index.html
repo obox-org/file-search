@@ -233,14 +233,23 @@
       flex: 1;
       min-height: 0;
       overflow-y: auto;
+      position: relative;
+      contain: strict;
     }
-
+    .virtual-spacer {
+      position: relative;
+      width: 100%;
+    }
     .row {
+      position: absolute;
+      left: 0;
+      right: 0;
+      height: 40px;
       display: grid;
       grid-template-columns: minmax(180px, 2fr) minmax(240px, 3fr) 92px 84px;
       gap: 10px;
       align-items: center;
-      padding: 7px 14px;
+      padding: 0 14px;
       border-bottom: 1px solid var(--wb-border);
       cursor: pointer;
       transition: background 0.1s ease;
@@ -678,36 +687,32 @@
         }
       }
 
-      function renderResults() {
-        const q = queryInput.value.trim();
-        if (!q) {
-          resultsEl.innerHTML =
-            '<div class="empty">' +
-              '<div>' + escapeHtml(tr('emptyPrompt')) + '</div>' +
-              '<div class="hint-pills">' +
-                '<span class="hint-code">*.pdf</span>' +
-                '<span class="hint-code">dir: project</span>' +
-                '<span class="hint-code">file: config</span>' +
-                '<span class="hint-code">ext:rs</span>' +
-              '</div>' +
-            '</div>';
-          footerStatsEl.textContent = '';
-          return;
-        }
+      const ROW_HEIGHT = 40;
+      const OVERSCAN = 6;
+      const folderSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: #eab308; flex-shrink: 0;"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
+      const fileSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--wb-text-muted); flex-shrink: 0;"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
+      let virtualSpacerEl = null;
+      let renderedStart = -1;
+      let renderedEnd = -1;
+      let scrollRaf = 0;
+      let disposed = false;
 
-        if (entries.length === 0) {
-          resultsEl.innerHTML = '<div class="empty">' + escapeHtml(tr('noMatch')) + '</div>';
-          return;
-        }
-
-        const folderSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: #eab308; flex-shrink: 0;"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>';
-        const fileSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color: var(--wb-text-muted); flex-shrink: 0;"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>';
-
-        resultsEl.innerHTML = entries.map((item, idx) => {
+      function renderVirtualWindow(force) {
+        if (!virtualSpacerEl || entries.length === 0) return;
+        const viewHeight = resultsEl.clientHeight || 400;
+        const scrollTop = resultsEl.scrollTop;
+        const start = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
+        const end = Math.min(entries.length, Math.ceil((scrollTop + viewHeight) / ROW_HEIGHT) + OVERSCAN);
+        if (!force && start === renderedStart && end === renderedEnd) return;
+        renderedStart = start;
+        renderedEnd = end;
+        const parts = [];
+        for (let idx = start; idx < end; idx++) {
+          const item = entries[idx];
           const icon = item.isDir ? folderSvg : fileSvg;
-          const sizeText = item.isDir ? tr('folder') : formatSize(item.size);
-          return (
-            '<div class="row' + (idx === selectedIndex ? ' selected' : '') + '" data-idx="' + idx + '">' +
+          const sizeText = item.isDir ? tr("folder") : formatSize(item.size);
+          parts.push(
+            '<div class="row' + (idx === selectedIndex ? " selected" : "") + '" data-idx="' + idx + '" style="transform:translateY(' + (idx * ROW_HEIGHT) + 'px)">' +
               '<div class="cell-name" title="' + escapeHtml(item.name) + '">' +
                 icon +
                 '<span class="text">' + escapeHtml(item.name) + '</span>' +
@@ -715,12 +720,34 @@
               '<div class="cell-path" title="' + escapeHtml(item.path) + '">' + escapeHtml(item.parentDir || item.path) + '</div>' +
               '<div class="cell-size">' + escapeHtml(sizeText) + '</div>' +
               '<div class="cell-actions">' +
-                '<button class="icon-btn" data-action="open" data-idx="' + idx + '" type="button">' + escapeHtml(tr('open')) + '</button>' +
-                '<button class="icon-btn" data-action="reveal" data-idx="' + idx + '" type="button">' + escapeHtml(tr('reveal')) + '</button>' +
+                '<button class="icon-btn" data-action="open" data-idx="' + idx + '" type="button">' + escapeHtml(tr("open")) + '</button>' +
+                '<button class="icon-btn" data-action="reveal" data-idx="' + idx + '" type="button">' + escapeHtml(tr("reveal")) + '</button>' +
               '</div>' +
             '</div>'
           );
-        }).join('');
+        }
+        virtualSpacerEl.innerHTML = parts.join("");
+      }
+
+      function renderResults() {
+        renderedStart = -1;
+        renderedEnd = -1;
+        virtualSpacerEl = null;
+        if (!queryInput.value.trim()) {
+          resultsEl.scrollTop = 0;
+          resultsEl.innerHTML = '<div class="empty">' + escapeHtml(tr("emptyHint")) + '</div>';
+          footerStatsEl.textContent = "";
+          return;
+        }
+        if (entries.length === 0) {
+          resultsEl.scrollTop = 0;
+          resultsEl.innerHTML = '<div class="empty">' + escapeHtml(tr("noMatch")) + '</div>';
+          return;
+        }
+        resultsEl.scrollTop = 0;
+        resultsEl.innerHTML = '<div class="virtual-spacer" style="height:' + (entries.length * ROW_HEIGHT) + 'px"></div>';
+        virtualSpacerEl = resultsEl.firstElementChild;
+        renderVirtualWindow(true);
       }
 
       async function openItem(entry, revealOnly) {
@@ -740,13 +767,22 @@
       let pendingSearch = false;
 
       function updateSelectionHighlight(nextIndex) {
-        const prevEl = resultsEl.querySelector('.row.selected');
-        if (prevEl) prevEl.classList.remove('selected');
+        const prevEl = resultsEl.querySelector(".row.selected");
+        if (prevEl) prevEl.classList.remove("selected");
         selectedIndex = nextIndex;
-        const nextEl = resultsEl.querySelector('.row[data-idx="' + selectedIndex + '"]');
-        if (nextEl) {
-          nextEl.classList.add('selected');
-          nextEl.scrollIntoView({ block: 'nearest' });
+        const itemTop = selectedIndex * ROW_HEIGHT;
+        const itemBottom = itemTop + ROW_HEIGHT;
+        const viewTop = resultsEl.scrollTop;
+        const viewBottom = viewTop + (resultsEl.clientHeight || 400);
+        if (itemTop < viewTop) {
+          resultsEl.scrollTop = itemTop;
+          renderVirtualWindow(true);
+        } else if (itemBottom > viewBottom) {
+          resultsEl.scrollTop = Math.max(0, itemBottom - (resultsEl.clientHeight || 400));
+          renderVirtualWindow(true);
+        } else {
+          const nextEl = resultsEl.querySelector('.row[data-idx="' + selectedIndex + '"]');
+          if (nextEl) nextEl.classList.add("selected");
         }
       }
 
@@ -765,17 +801,16 @@
           return;
         }
         const effectiveQuery =
-          filterMode === 'dir' ? 'dir: ' + raw :
-          filterMode === 'file' ? 'file: ' + raw :
+          filterMode === "dir" ? "dir: " + raw :
+          filterMode === "file" ? "file: " + raw :
           raw;
-
         const seq = ++searchSeq;
         if (!window.obox || !window.obox.commands) return;
         searchInFlight = true;
         pendingSearch = false;
         try {
-          const res = await window.obox.commands.executeCommand('fileSearch.search', effectiveQuery, 200);
-          if (seq === searchSeq && res) {
+          const res = await window.obox.commands.executeCommand("fileSearch.search", effectiveQuery, 200);
+          if (!disposed && seq === searchSeq && res) {
             entries = Array.isArray(res.entries) ? res.entries : [];
             selectedIndex = 0;
             lastStatus.indexedCount = Number(res.indexedCount || lastStatus.indexedCount || 0);
@@ -785,13 +820,13 @@
             renderResults();
             const total = Number(res.totalMatches || entries.length);
             const ms = Number(res.durationMs || 0).toFixed(1);
-            footerStatsEl.textContent = entries.length + (total > entries.length ? ' / ' + total : '') + ' · ' + ms + 'ms';
+            footerStatsEl.textContent = entries.length + (total > entries.length ? " / " + total : "") + " · " + ms + "ms";
           }
         } catch (err) {
           console.error(err);
         } finally {
           searchInFlight = false;
-          if (pendingSearch) {
+          if (!disposed && pendingSearch) {
             pendingSearch = false;
             void runSearch();
           }
@@ -799,18 +834,23 @@
       }
 
       async function pollStatus() {
-        if (statusTimer) clearTimeout(statusTimer);
-        if (!window.obox || !window.obox.commands) return;
+        if (statusTimer) {
+          clearTimeout(statusTimer);
+          statusTimer = null;
+        }
+        if (disposed || document.hidden || !window.obox || !window.obox.commands) return;
         try {
-          const status = await window.obox.commands.executeCommand('fileSearch.getStatus');
-          if (status && typeof status === 'object') {
+          const status = await window.obox.commands.executeCommand("fileSearch.getStatus");
+          if (!disposed && status && typeof status === "object") {
             lastStatus = Object.assign({}, lastStatus, status);
             renderStatus();
           }
         } catch {
           // Ignore while extension activates
         }
-        statusTimer = setTimeout(pollStatus, lastStatus.indexing ? 1000 : 8000);
+        if (!disposed && !document.hidden) {
+          statusTimer = setTimeout(pollStatus, lastStatus.indexing ? 1000 : 8000);
+        }
       }
 
       async function triggerIndexBuild(mode) {
@@ -818,9 +858,9 @@
         incrementalBtn.disabled = true;
         fullRebuildBtn.disabled = true;
         try {
-          const cmd = mode === 'incremental' ? 'fileSearch.incrementalIndex' : 'fileSearch.rebuildIndex';
+          const cmd = mode === "incremental" ? "fileSearch.incrementalIndex" : "fileSearch.rebuildIndex";
           const status = await window.obox.commands.executeCommand(cmd, { mode });
-          if (status && typeof status === 'object') {
+          if (!disposed && status && typeof status === "object") {
             lastStatus = Object.assign({}, lastStatus, status);
             renderStatus();
           }
@@ -830,80 +870,114 @@
         pollStatus();
       }
 
-      queryInput.addEventListener('input', () => {
+      const onScroll = () => {
+        if (scrollRaf) return;
+        scrollRaf = requestAnimationFrame(() => {
+          scrollRaf = 0;
+          renderVirtualWindow(false);
+        });
+      };
+      const onResize = () => {
+        renderVirtualWindow(false);
+      };
+      const onVisibilityChange = () => {
+        if (document.hidden) {
+          if (statusTimer) {
+            clearTimeout(statusTimer);
+            statusTimer = null;
+          }
+        } else {
+          void pollStatus();
+        }
+      };
+      const onHostMessage = (event) => {
+        const msg = event.data;
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "obox:theme" && msg.tokens) {
+          const root = document.documentElement;
+          Object.entries(msg.tokens).forEach(([k, v]) => {
+            const cssVar = "--wb-" + k.replace(/([A-Z])/g, "-$1").toLowerCase();
+            root.style.setProperty(cssVar, String(v));
+          });
+        } else if (msg.type === "obox:i18n" && msg.locale) {
+          locale = msg.locale;
+          applyLocale();
+        }
+      };
+      const cleanup = () => {
+        disposed = true;
+        if (statusTimer) clearTimeout(statusTimer);
+        if (debounceTimer) clearTimeout(debounceTimer);
+        if (scrollRaf) cancelAnimationFrame(scrollRaf);
+        statusTimer = null;
+        debounceTimer = null;
+        scrollRaf = 0;
+        entries = [];
+        resultsEl.removeEventListener("scroll", onScroll);
+        window.removeEventListener("resize", onResize);
+        window.removeEventListener("message", onHostMessage);
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      };
+
+      resultsEl.addEventListener("scroll", onScroll, { passive: true });
+      window.addEventListener("resize", onResize);
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      window.addEventListener("message", onHostMessage);
+      window.addEventListener("pagehide", cleanup);
+      window.addEventListener("beforeunload", cleanup);
+
+      queryInput.addEventListener("input", () => {
         if (debounceTimer) clearTimeout(debounceTimer);
         debounceTimer = setTimeout(() => void runSearch(), 80);
       });
-
-      queryInput.addEventListener('keydown', (e) => {
-        if (e.key === 'ArrowDown') {
+      queryInput.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowDown") {
           e.preventDefault();
           if (entries.length > 0) {
             updateSelectionHighlight(Math.min(selectedIndex + 1, entries.length - 1));
           }
-        } else if (e.key === 'ArrowUp') {
+        } else if (e.key === "ArrowUp") {
           e.preventDefault();
           if (entries.length > 0) {
             updateSelectionHighlight(Math.max(selectedIndex - 1, 0));
           }
-        } else if (e.key === 'Enter' && entries[selectedIndex]) {
+        } else if (e.key === "Enter" && entries[selectedIndex]) {
           e.preventDefault();
           openItem(entries[selectedIndex], e.ctrlKey || e.metaKey);
         }
       });
-
-      resultsEl.addEventListener('click', (e) => {
-        const btn = e.target.closest('button[data-action]');
+      resultsEl.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-action]");
         if (btn) {
-          const idx = Number(btn.getAttribute('data-idx'));
-          const action = btn.getAttribute('data-action');
-          if (entries[idx]) openItem(entries[idx], action === 'reveal');
+          const idx = Number(btn.getAttribute("data-idx"));
+          const action = btn.getAttribute("data-action");
+          if (entries[idx]) openItem(entries[idx], action === "reveal");
           return;
         }
-        const row = e.target.closest('.row');
+        const row = e.target.closest(".row");
         if (row) {
-          updateSelectionHighlight(Number(row.getAttribute('data-idx')));
+          updateSelectionHighlight(Number(row.getAttribute("data-idx")));
         }
       });
-
-      resultsEl.addEventListener('dblclick', (e) => {
-        const row = e.target.closest('.row');
+      resultsEl.addEventListener("dblclick", (e) => {
+        const row = e.target.closest(".row");
         if (!row) return;
-        const idx = Number(row.getAttribute('data-idx'));
+        const idx = Number(row.getAttribute("data-idx"));
         if (entries[idx]) openItem(entries[idx], false);
       });
-
-      document.querySelectorAll('.chip').forEach((chip) => {
-        chip.addEventListener('click', () => {
-          filterMode = chip.getAttribute('data-filter') || 'all';
-          document.querySelectorAll('.chip').forEach((c) => c.classList.toggle('active', c === chip));
+      document.querySelectorAll(".chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          filterMode = chip.getAttribute("data-filter") || "all";
+          document.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === chip));
           void runSearch();
         });
       });
-
-      incrementalBtn.addEventListener('click', () => {
-        void triggerIndexBuild('incremental');
+      incrementalBtn.addEventListener("click", () => {
+        void triggerIndexBuild("incremental");
       });
-
-      fullRebuildBtn.addEventListener('click', () => {
-        void triggerIndexBuild('full');
+      fullRebuildBtn.addEventListener("click", () => {
+        void triggerIndexBuild("full");
       });
-
-      window.addEventListener('message', (event) => {
-        const msg = event.data;
-        if (!msg || typeof msg !== 'object') return;
-        if (msg.type === 'obox:theme' && msg.tokens) {
-          const root = document.documentElement;
-          Object.entries(msg.tokens).forEach(([k, v]) => {
-            const cssVar = '--wb-' + k.replace(/([A-Z])/g, '-$1').toLowerCase();
-            root.style.setProperty(cssVar, String(v));
-          });
-        } else if (msg.type === 'obox:i18n' && msg.locale) {
-          locale = msg.locale;
-          applyLocale();
-        }
-      });
-
       applyLocale();
       pollStatus();
     })();
