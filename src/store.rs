@@ -30,16 +30,45 @@ fn open(engine: &FileSearchEngine, write: bool) -> Result<Connection> {
         Connection::open_with_flags(dir.join(DB), OpenFlags::SQLITE_OPEN_READ_ONLY)?
     };
     db.busy_timeout(Duration::from_secs(5))?;
-    db.execute_batch("PRAGMA mmap_size=0; PRAGMA cache_size=-4096; PRAGMA temp_store=FILE;")?;
     if write {
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+        db.execute_batch(
+            "PRAGMA mmap_size=0; PRAGMA cache_size=-1024; PRAGMA temp_store=FILE; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA journal_size_limit=4194304;
             CREATE TABLE IF NOT EXISTS summary(id INTEGER PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS dirs(id INTEGER PRIMARY KEY, path TEXT UNIQUE, stamp INTEGER, n INTEGER DEFAULT 0);
             CREATE TABLE IF NOT EXISTS blocks(dir INTEGER, data BLOB);
-            CREATE INDEX IF NOT EXISTS by_dir ON blocks(dir);")?;
+            CREATE INDEX IF NOT EXISTS by_dir ON blocks(dir);",
+        )?;
+    } else {
+        db.execute_batch("PRAGMA mmap_size=0; PRAGMA cache_size=-512; PRAGMA temp_store=FILE;")?;
     }
     Ok(db)
 }
+
+#[cfg(target_os = "windows")]
+fn trim_process_memory_after_scan() {
+    use std::ffi::c_void;
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetProcessHeap() -> *mut c_void;
+        fn HeapCompact(h_heap: *mut c_void, dw_flags: u32) -> usize;
+        fn SetProcessWorkingSetSize(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            let _ = HeapCompact(heap, 0);
+        }
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn trim_process_memory_after_scan() {}
+
 fn save(db: &Connection, s: &mut Summary) -> Result<()> {
     s.dirs = db.query_row("SELECT count(*) FROM dirs", [], |r| r.get(0))?;
     db.execute(
@@ -117,6 +146,7 @@ pub(super) fn load(e: &FileSearchEngine, gen: u64) -> Result<Option<Summary>> {
         })
         .optional()?
     {
+        let _ = db.execute_batch("PRAGMA shrink_memory;");
         return Ok(Some(serde_json::from_str(&raw)?));
     }
     let legacy = e.cache_file_path();
@@ -217,30 +247,6 @@ pub(super) fn load(e: &FileSearchEngine, gen: u64) -> Result<Option<Summary>> {
             skip_str(&mut r, &mut skip)?
         }
         let is_dir = read_u8(&mut r)? != 0;
-        // V3 entries reference the directory table. Ignore trailing in-memory search accelerators.
-        if v3 {
-            let name = read_str(&mut r)?;
-            let dir = read_u32(&mut r)? as usize;
-            if dir >= dirs {
-                return Err("invalid directory reference".into());
-            }
-            r.read_exact(&mut [0; 2])?;
-            let next = (dir + 1) as i64;
-            if id != next || buf.len() >= BLOCK {
-                flush(&tx, id, &mut buf, n)?;
-                n = 0;
-                id = next;
-            }
-            append(
-                &mut buf,
-                &name,
-                read_u8(&mut r)? != 0,
-                read_u64(&mut r)?,
-                read_u64(&mut r)?,
-            )?;
-            n += 1;
-            continue;
-        }
         skip_str(&mut r, &mut skip)?;
         let path = Path::new(&path);
         let parent = path
@@ -270,6 +276,9 @@ pub(super) fn load(e: &FileSearchEngine, gen: u64) -> Result<Option<Summary>> {
     check(e, gen)?;
     save(&tx, &mut s)?;
     tx.commit()?;
+    let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+    drop(db);
+    trim_process_memory_after_scan();
     Ok(Some(s))
 }
 
@@ -492,6 +501,9 @@ pub(super) fn scan(
     };
     save(&tx, &mut s)?;
     tx.commit()?;
+    let _ = db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory;");
+    drop(db);
+    trim_process_memory_after_scan();
     Ok(s)
 }
 
@@ -533,13 +545,19 @@ pub(super) fn search(
     // For filtered searches try a block-pruned exact pass first. Only pay for
     // fuzzy matching if the exact pass cannot fill the list. Both passes see
     // the same SQLite snapshot, even across a concurrent index commit.
-    if can_fuzzy && !query.exts.is_empty() {
-        let result = scan_matches(&tx, e, query, limit, seq, false)?;
-        if result.1 >= limit || e.search_seq.load(Ordering::Relaxed) != seq {
-            return Ok(result);
+    let result = if can_fuzzy && !query.exts.is_empty() {
+        let exact_res = scan_matches(&tx, e, query, limit, seq, false)?;
+        if exact_res.1 >= limit || e.search_seq.load(Ordering::Relaxed) != seq {
+            Ok(exact_res)
+        } else {
+            scan_matches(&tx, e, query, limit, seq, can_fuzzy)
         }
-    }
-    scan_matches(&tx, e, query, limit, seq, can_fuzzy)
+    } else {
+        scan_matches(&tx, e, query, limit, seq, can_fuzzy)
+    };
+    drop(tx);
+    let _ = db.execute_batch("PRAGMA shrink_memory;");
+    result
 }
 
 fn scan_matches(

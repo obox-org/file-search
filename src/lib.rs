@@ -750,8 +750,25 @@ fn should_skip_virtual_mount(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn should_skip_virtual_mount(_path: &Path) -> bool {
-    false
+fn should_skip_virtual_mount(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let trimmed = lower.trim_end_matches(|c| c == '\\' || c == '/');
+    if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+        let name_lower = name.to_ascii_lowercase();
+        if name_lower == "$recycle.bin"
+            || name_lower == "system volume information"
+            || name_lower == "$windows.~bt"
+            || name_lower == "$windows.~ws"
+        {
+            return true;
+        }
+    }
+    trimmed.ends_with("\\windows\\winsxs")
+        || trimmed.ends_with("\\windows\\softwaredistribution")
+        || trimmed.ends_with("\\windows\\installer")
+        || trimmed.ends_with("\\windows\\servicing")
+        || trimmed.ends_with("\\windows\\temp")
+        || trimmed.ends_with("\\programdata\\package cache")
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
