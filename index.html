@@ -928,7 +928,7 @@
 
       queryInput.addEventListener("input", () => {
         if (debounceTimer) clearTimeout(debounceTimer);
-        debounceTimer = setTimeout(() => void runSearch(), 80);
+        debounceTimer = setTimeout(() => void runSearch(), 25);
       });
       queryInput.addEventListener("keydown", (e) => {
         if (e.key === "ArrowDown") {

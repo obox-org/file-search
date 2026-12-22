@@ -307,6 +307,9 @@ fn skip_str<R: Read>(r: &mut R, scratch: &mut Vec<u8>) -> std::io::Result<()> {
 
 struct FileSearchEngine {
     writer: Mutex<()>,
+    reader: Mutex<Option<(PathBuf, rusqlite::Connection)>>,
+    gram_bucket_count: AtomicUsize,
+    gram_ready: AtomicBool,
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     roots: RwLock<Vec<String>>,
     configured_roots: RwLock<Option<Vec<String>>>,
@@ -343,6 +346,9 @@ impl FileSearchEngine {
     fn new() -> Self {
         Self {
             writer: Mutex::new(()),
+            reader: Mutex::new(None),
+            gram_bucket_count: AtomicUsize::new(0),
+            gram_ready: AtomicBool::new(false),
             workers: Mutex::new(Vec::new()),
             roots: RwLock::new(Vec::new()),
             configured_roots: RwLock::new(None),
@@ -449,9 +455,9 @@ impl FileSearchEngine {
                 .join(store::DB)
                 .to_string_lossy()
                 .into_owned(),
-            index_algorithm: "SQLite directory blocks".into(),
+            index_algorithm: "SQLite trigram + directory blocks".into(),
             dir_node_count: self.dir_node_count.load(Ordering::Relaxed),
-            gram_bucket_count: 0,
+            gram_bucket_count: self.gram_bucket_count.load(Ordering::Relaxed),
             indexed_count: self.indexed_count.load(Ordering::Relaxed),
             scanned_count: self.scanned_count.load(Ordering::Relaxed),
             scanned_dirs: self.scanned_dirs.load(Ordering::Relaxed),
@@ -493,6 +499,9 @@ impl FileSearchEngine {
         let handles = std::mem::take(&mut *self.workers.lock().unwrap());
         for handle in handles {
             let _ = handle.join();
+        }
+        if let Ok(mut guard) = self.reader.lock() {
+            *guard = None;
         }
         self.scheduler_started.store(false, Ordering::SeqCst);
     }
@@ -564,6 +573,8 @@ impl FileSearchEngine {
         *self.roots.write().unwrap() = s.roots;
         *self.last_duration_ms.write().unwrap() = s.elapsed;
         self.dir_node_count.store(s.dirs, Ordering::Relaxed);
+        self.gram_bucket_count.store(s.grams, Ordering::Relaxed);
+        self.gram_ready.store(s.gram_version >= store::GRAM_VERSION, Ordering::Release);
         self.indexed_count.store(s.count, Ordering::SeqCst);
         self.scanned_count.store(s.count, Ordering::SeqCst);
         self.added_count.store(s.added, Ordering::SeqCst);
